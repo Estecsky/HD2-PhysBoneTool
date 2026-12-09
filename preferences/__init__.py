@@ -19,7 +19,7 @@ class HD2PB_AddonPreferences(bpy.types.AddonPreferences):
         layout = self.layout
         layout.label(text="稳定版本按版本标签检查", icon='INFO')
         layout.label(text="更新后请重启 Blender。")
-        layout.label(text="本次会话用过物理预览时，请重启后先更新，再开启预览。", icon='ERROR')
+        layout.label(text="安装更新前请先结束动作预览。", icon='INFO')
         addon_updater_ops.check_for_update_background()
         addon_updater_ops.update_settings_ui(self, context)
 

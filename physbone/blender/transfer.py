@@ -70,6 +70,9 @@ def transfer_project(source, target, mapping, *, source_consumers=...):
                 node.update(angle_limits.frame_values(q))
     for collider in values["colliders"]:
         transform = local_frame(collider["bone_name"])
+        if collider.get("origin_set"):
+            collider["origin_a"] = tuple(transform @ Vector(collider["origin_a"]))
+            collider["origin_b"] = tuple(transform @ Vector(collider["origin_b"]))
         collider["a"] = tuple(transform @ Vector(collider["a"]))
         collider["b"] = tuple((transform.to_3x3().normalized() @ Vector(collider["b"]))
                               if collider["kind"] == "PLANE" else transform @ Vector(collider["b"]))

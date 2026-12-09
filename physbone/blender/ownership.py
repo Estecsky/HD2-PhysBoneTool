@@ -533,7 +533,8 @@ def resolve_controller(controller, expected_type=None, *, require_unique=True):
     if not getattr(controller, "hd2pb_controller_schema", 0):
         if not getattr(controller, "hd2pb_preview_schema", 0):
             raise HD2PBError("当前对象不是 HD2 物理骨编辑对象")
-        if getattr(controller, "hd2pb_preview_kind", properties.PREVIEW_NONE) not in {
+        kind = controller.hd2pb_preview_kind
+        if kind not in {
             properties.PREVIEW_CHAIN_CURVE,
             properties.PREVIEW_COLLIDER_SHAPE,
             properties.PREVIEW_NODE_LIMIT_AXIS,
@@ -623,20 +624,11 @@ def _name_issue(kind, name, seen_names):
 
 
 def pose_driver_target_bones(project, bones):
-    """只读衣物目标占用；禁用规则和随 Bone 重命名保留的标记也保留占用。
-
-    此函数只检查角色，不检查输入骨、曲线或中立姿态；完整规则由
-    adapter 的衣物作者桥接校验。普通 HD2PHY1 保持自己的物理校验。
-    孤立标记仍保守视为占用。
-    """
-    targets = {
-        rule.target_bone for rule in getattr(project, "pose_drivers", ())
-        if rule.target_bone
-    }
-    targets.update(
-        bone.name for bone in bones
-        if bone.get("HD2PB_PoseDriverMarker", None) is not None
-    )
+    """已绑定姿态规则的目标；禁用条目及骨骼重命名后留下的标记也占用姿态目标。"""
+    targets = {rule.target_bone for rule in getattr(project, "pose_drivers", ()) if rule.target_bone}
+    for bone in bones:
+        if bone.get("HD2PB_PoseDriverMarker") is not None:
+            targets.add(bone.name)
     return targets
 
 
@@ -647,6 +639,25 @@ def simulated_bone_names(project):
         for index, node in enumerate(chain.nodes)
         if index > 0 or chain.root_swing
     }
+
+
+def collider_attachment_issue(owner, simulated, kind, dynamic, bone_a, bone_b):
+    if bone_b and (kind != "CAPSULE" or not bone_a):
+        return "双端绑定需要胶囊与起点骨"
+    if dynamic and not bone_a:
+        return "动态碰撞体必须选择物理节点骨"
+    if dynamic and bone_a == bone_b:
+        return "双端动态胶囊需要两根不同的物理节点骨"
+    for name in (bone_a, bone_b):
+        if not name:
+            continue
+        if owner.data.bones.get(name) is None:
+            return f"骨架中不存在吸附骨“{name}”"
+        if dynamic and name not in simulated:
+            return f"动态碰撞体只能吸附模拟节点骨，“{name}”不属于模拟节点"
+        if not dynamic and name in simulated:
+            return f"固定碰撞体不能跟随模拟骨“{name}”"
+    return None
 
 
 def canonical_issues(owner, *, require_chains=True):
@@ -712,7 +723,6 @@ def canonical_issues(owner, *, require_chains=True):
     chain_names = set()
     simulated = set()
     drivers = set()
-    pose_targets = pose_driver_target_bones(project, owner.data.bones)
     for chain in project.chains:
         problem = _name_issue("物理骨链", chain.display_name, chain_names)
         if problem:
@@ -731,11 +741,6 @@ def canonical_issues(owner, *, require_chains=True):
             )
         previous_bone = None
         for index, node in enumerate(chain.nodes):
-            if node.bone_name in pose_targets and (index > 0 or chain.root_swing):
-                issues.append(
-                    f"物理骨链“{chain.display_name}”的骨骼“{node.bone_name}”已被衣物姿态驱动目标占用；"
-                    "姿态目标骨与真正模拟骨互斥（含可摆动链根及禁用的姿态驱动）；固定链根允许作为目标"
-                )
             if node.override_collision_filter and index == 0:
                 issues.append(f"链“{chain.display_name}”的固定位置根节点不参与接触，不能单独设置碰撞")
             if int(node.group_mask) <= 0 or int(node.collision_mask) < 0:
@@ -787,39 +792,10 @@ def canonical_issues(owner, *, require_chains=True):
         if int(collider.group_mask) <= 0 or int(collider.collision_mask) < 0:
             issues.append(f"碰撞体“{collider.display_name}”的所属组须大于 0，允许碰撞组不能为负数")
         dynamic = collider.attachment_mode == "DYNAMIC"
-        if dynamic and not collider.bone_name:
-            issues.append(f"动态碰撞体“{collider.display_name}”必须吸附一个模拟节点")
-        if dynamic and collider.kind == "PLANE":
-            issues.append(f"动态碰撞体“{collider.display_name}”只支持球形或胶囊，不能使用无限平面")
-        if collider.bone_name:
-            if any(c.root_swing and c.nodes and c.nodes[0].bone_name == collider.bone_name for c in project.chains):
-                issues.append(f"碰撞体“{collider.display_name}”不能附着可摆动根骨；身体避让体请附着固定父骨")
-            bone = owner.data.bones.get(collider.bone_name)
-            if bone is None:
-                issues.append(
-                    f"碰撞体“{collider.display_name}”引用不存在的骨骼“{collider.bone_name}”"
-                )
-            if dynamic and collider.bone_name not in simulated:
-                issues.append(
-                    f"动态碰撞体“{collider.display_name}”只能吸附本项目唯一的模拟节点"
-                )
-            if not dynamic and collider.bone_name in simulated:
-                issues.append(
-                    f"静态碰撞体“{collider.display_name}”不能跟随模拟骨骼“{collider.bone_name}”"
-                )
-        bone_name_b = str(getattr(collider, "bone_name_b", "") or "")
-        if bone_name_b:
-            if collider.kind != "CAPSULE":
-                issues.append(f"碰撞体“{collider.display_name}”只有胶囊形状可以设置第二端骨骼")
-            if dynamic:
-                issues.append(f"动态碰撞体“{collider.display_name}”不能同时吸附两根骨骼")
-            bone_b = owner.data.bones.get(bone_name_b)
-            if bone_b is None:
-                issues.append(f"碰撞体“{collider.display_name}”引用不存在的终点骨骼“{bone_name_b}”")
-            if bone_name_b in simulated:
-                issues.append(f"静态碰撞体“{collider.display_name}”不能跟随模拟终点骨“{bone_name_b}”")
-        elif collider.kind != "CAPSULE" and getattr(collider, "bone_name_b", ""):
-            issues.append(f"碰撞体“{collider.display_name}”的终点骨骼字段无效")
+        problem = collider_attachment_issue(owner, simulated, collider.kind, dynamic,
+                                           collider.bone_name, collider.bone_name_b)
+        if problem:
+            issues.append(f"碰撞体“{collider.display_name}”　{problem}")
         if collider.kind == "PLANE":
             normal_length = math.sqrt(sum(value * value for value in collider.b))
             if normal_length < 1.0e-6:

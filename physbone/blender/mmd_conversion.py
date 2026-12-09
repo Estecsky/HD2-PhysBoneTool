@@ -297,6 +297,7 @@ def convert_mmd(owner, *, mode="LIGHT"):
                 collider.bone_name = values["bone"]
                 for key in ("kind", "a", "b", "radius", "group_mask", "collision_mask"):
                     setattr(collider, key, values[key])
+                properties.capture_collider_origin(collider)
             by_source_name = {entry['name']: chain for entry, chain in zip(plan['chains'], project.chains)}
             for i, values in enumerate(plan['chain_links']):
                 link = project.chain_links.add()

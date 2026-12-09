@@ -32,6 +32,7 @@ ASPECT_RADIUS = "RADIUS"
 ASPECT_COLLIDER_POINTS = "COLLIDER_POINTS"
 ASPECT_LIMIT = "LIMIT"
 ASPECT_REFERENCE = "REFERENCE"
+ASPECT_LIMIT_VISIBILITY = "LIMIT_VISIBILITY"
 ASPECT_LABEL = "LABEL"
 ASPECT_STYLE = "STYLE"
 ASPECT_PLANE_GEOMETRY = "PLANE_GEOMETRY"
@@ -46,6 +47,8 @@ DATA_KIND_KEY = "hd2pb_preview_kind"
 DATA_UUID_KEY = "hd2pb_preview_uuid"
 DATA_CHAIN_KEY = "hd2pb_chain_uuid"
 DATA_MATERIAL_VARIANT_KEY = "hd2pb_material_variant"
+# Stored on generated Curve and Material datablocks by the retired preview.
+RETIRED_PREVIEW_KIND = "SKIRT_PANEL"
 DISPLAY_NAME_KEY = "hd2pb_display_name"
 COLLIDER_ENDPOINT_KEY = "hd2pb_collider_endpoint"
 COLLIDER_KIND_KEY = "hd2pb_collider_kind"
@@ -53,6 +56,7 @@ _BLENDER_ID_NAME_BYTES = 63
 
 _KIND_LABELS = {
     properties.PREVIEW_CHAIN_CURVE: "骨链曲线",
+    properties.PREVIEW_SEGMENT_CAPSULE: "链段胶囊",
     properties.PREVIEW_NODE_RADIUS: "节点半径",
     properties.PREVIEW_NODE_LIMIT: "节点角限",
     properties.PREVIEW_NODE_LIMIT_AXIS: "角限旋转轴",
@@ -72,6 +76,8 @@ _FLUSHING = False
 _KNOWN_OWNERS = {}
 _REST_SIGNATURES = {}
 _REST_PENDING = {}
+_LIMIT_SELECTION = ()
+_LIMIT_SELECTION_BUS = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,6 +351,25 @@ def is_preview_object(obj):
     return bool(getattr(obj, "hd2pb_preview_schema", 0))
 
 
+def is_retired_preview(obj, owner, project_uuid):
+    data = obj.data
+    return (
+        data is not None and data.get(DATA_KIND_KEY) == RETIRED_PREVIEW_KIND
+        # Read the original numeric enum slots before asking Blender RNA for a removed name.
+        and obj.get(DATA_ENTITY_TYPE_KEY) == 8 and obj.get(DATA_KIND_KEY) == 10
+        and obj.type == "CURVE" and obj.library is None and data.library is None
+        and obj.hd2pb_preview_schema == data.get(DATA_SCHEMA_KEY) == properties.PREVIEW_SCHEMA_VERSION
+        and obj.hd2pb_owner_object == data.get(DATA_OWNER_KEY) == owner
+        and obj.hd2pb_project_uuid == data.get(DATA_PROJECT_KEY) == project_uuid
+        and obj.hd2pb_entity_uuid == data.get(DATA_ENTITY_KEY)
+        and ownership.is_valid_uuid(obj.hd2pb_entity_uuid)
+        and data.get(DATA_ENTITY_TYPE_KEY) == RETIRED_PREVIEW_KIND
+        and ownership.is_valid_uuid(obj.hd2pb_preview_uuid)
+        and ownership.is_valid_uuid(data.get(DATA_UUID_KEY, ""))
+        and not obj.hd2pb_controller_schema
+    )
+
+
 def is_exact_preview_object(obj, owner, project_uuid):
     entity_type = getattr(obj, "hd2pb_entity_type", properties.ENTITY_NONE)
     entity_uuid = getattr(obj, "hd2pb_entity_uuid", "")
@@ -382,7 +407,11 @@ def is_owned_preview_datablock(datablock, owner, project_uuid):
 def material_variant_is_valid(kind, variant):
     """材质变体只用于同一预览 kind 内的可视状态，不改变实体类型。"""
 
-    return variant == ""
+    return (
+        variant == ""
+        or (kind == properties.PREVIEW_CHAIN_CURVE and variant == "SEGMENT")
+        or (kind == properties.PREVIEW_COLLIDER_SHAPE and variant == "DYNAMIC")
+    )
 
 
 def _is_exact_preview_material(material, owner, project_uuid, kind, variant=""):
@@ -431,6 +460,7 @@ def build_project_index(owner):
         raise ownership.HD2PBError("项目的 Outliner 根集合缺失；请执行“修复编辑投影”")
     controllers = defaultdict(list)
     previews = defaultdict(list)
+    retired = []
     materials = defaultdict(list)
     material_local_users = defaultdict(int)
     counted_data = set()
@@ -439,6 +469,9 @@ def build_project_index(owner):
             if getattr(obj, "hd2pb_controller_schema", 0):
                 controllers[(obj.hd2pb_entity_type, obj.hd2pb_entity_uuid)].append(obj)
             elif getattr(obj, "hd2pb_preview_schema", 0):
+                if is_retired_preview(obj, owner, project.project_uuid):
+                    retired.append(obj)
+                    continue
                 previews[
                     (obj.hd2pb_entity_type, obj.hd2pb_entity_uuid, obj.hd2pb_preview_kind)
                 ].append(obj)
@@ -472,6 +505,7 @@ def build_project_index(owner):
         "root": root,
         "controllers": controllers,
         "previews": previews,
+        "retired": retired,
         "materials": materials,
         "material_local_users": material_local_users,
     }
@@ -520,21 +554,32 @@ def project_preview_objects(owner):
         for collection in _iter_collection_tree(root)
         for obj in collection.objects
         if getattr(obj, "hd2pb_preview_schema", 0)
+        and not is_retired_preview(obj, owner, project.project_uuid)
     ]
 
 
 def _expected_material_variant(project, entity_type, entity_uuid, kind):
+    if entity_type == properties.ENTITY_COLLIDER and kind in {
+        properties.PREVIEW_COLLIDER_SHAPE, properties.PREVIEW_COLLIDER_ENDPOINT,
+    }:
+        found = ownership.find_entity(project, entity_type, entity_uuid)
+        if found is None:
+            raise ownership.HD2PBError("预览引用的碰撞体已不存在")
+        return "DYNAMIC" if found[0].attachment_mode == "DYNAMIC" else ""
     if kind != properties.PREVIEW_CHAIN_CURVE or entity_type != properties.ENTITY_CHAIN:
         return ""
     result = ownership.find_entity(project, entity_type, entity_uuid)
     if result is None:
         raise ownership.HD2PBError("骨链曲线引用的 canonical Chain 已不存在")
-    return ""
+    return "SEGMENT" if properties.patch_segments(result[0]) else ""
 
 
 def _kind_color(project, kind, variant=""):
+    if variant == "DYNAMIC":
+        return tuple(project.preview_dynamic_collider_color)
     field = {
-        properties.PREVIEW_CHAIN_CURVE: "preview_chain_color",
+        properties.PREVIEW_CHAIN_CURVE: "preview_segment_chain_color" if variant == "SEGMENT" else "preview_chain_color",
+        properties.PREVIEW_SEGMENT_CAPSULE: "preview_segment_capsule_color",
         properties.PREVIEW_NODE_RADIUS: "preview_node_color",
         properties.PREVIEW_NODE_LIMIT: "preview_limit_color",
         properties.PREVIEW_NODE_LIMIT_AXIS: "preview_limit_color",
@@ -583,7 +628,7 @@ def _ensure_stage_material(stage, owner, project, kind, variant=""):
     if material is not None:
         return material
     preview_uuid = ownership.new_uuid()
-    variant_label = ""
+    variant_label = " · 动态" if variant == "DYNAMIC" else ""
     material = bpy.data.materials.new(
         f"HD2PB · {_KIND_LABELS[kind]}{variant_label} · {_safe_label(owner.name, '骨架')}"
     )
@@ -706,11 +751,79 @@ def _effective_isolation_uuid(project):
     return ""
 
 
+def _limit_active_selected(obj):
+    if obj.select_get():
+        return True
+    # Blender 隐藏对象时会清除其选中位。总开关/隔离的暂时隐藏应保留当前
+    # 编辑目标；用户在可见时主动取消选择则由下一次选择同步清除。
+    owner = obj.hd2pb_owner_object
+    return bool(obj.hide_viewport and owner is not None and _LIMIT_SELECTION
+                and _LIMIT_SELECTION[:4] == (owner.as_pointer(), obj.hd2pb_project_uuid,
+                                             obj.hd2pb_entity_type, obj.hd2pb_entity_uuid)
+                and _LIMIT_SELECTION[4])
+
+
+def limit_edit_selection(project, context=None):
+    """只读解析真实活动选区；不使用导航列表的历史行号。"""
+    context = context or bpy.context
+    obj = context.view_layer.objects.active if context.view_layer else None
+    if (obj is None or context.mode != "OBJECT" or not _limit_active_selected(obj)
+            or obj.hd2pb_owner_object != project.authoring_object
+            or obj.hd2pb_project_uuid != project.project_uuid):
+        return None, None
+    kind = obj.hd2pb_entity_type
+    if kind not in {properties.ENTITY_CHAIN, properties.ENTITY_NODE}:
+        return None, None
+    found = ownership.find_entity(project, kind, obj.hd2pb_entity_uuid)
+    if found is None:
+        return None, None
+    entity, parent = found
+    if kind == properties.ENTITY_NODE:
+        return parent, entity
+    # 当前节点模式下选链，直接给出首个已启用且可显示的角限。
+    node = next((node for i, node in enumerate(entity.nodes) if i > 0
+                 and node.limit_kind != "NONE"
+                 and (project.preview_show_driver_limits if i == 1 else project.preview_show_limits)), None)
+    return entity, node
+
+
+def _sync_limit_selection():
+    """活动对象变化只排队显示样式，不重建角限几何。"""
+    global _LIMIT_SELECTION
+    if not _REGISTERED or _DATA_CHANGING:
+        return
+    context = bpy.context
+    obj = context.view_layer.objects.active if context.view_layer else None
+    owner = getattr(obj, "hd2pb_owner_object", None)
+    signature = ()
+    if _live_owner(owner):
+        signature = (owner.as_pointer(), owner.data.hd2pb_project.project_uuid,
+                     obj.hd2pb_entity_type, obj.hd2pb_entity_uuid,
+                     _limit_active_selected(obj), context.mode, context.view_layer.as_pointer())
+    if signature == _LIMIT_SELECTION:
+        return
+    pointers = {key[0] for key in (_LIMIT_SELECTION, signature) if key}
+    _LIMIT_SELECTION = signature
+    for pointer in pointers:
+        candidate = _KNOWN_OWNERS.get(pointer)
+        if _live_owner(candidate):
+            project = candidate.data.hd2pb_project
+            if project.preview_limit_scope != "ALL":
+                _queue(candidate, properties.ENTITY_PROJECT, project.project_uuid, ASPECT_LIMIT_VISIBILITY)
+
+
+def _subscribe_limit_selection():
+    bpy.msgbus.clear_by_owner(_LIMIT_SELECTION_BUS)
+    bpy.msgbus.subscribe_rna(key=(bpy.types.LayerObjects, "active"),
+                            owner=_LIMIT_SELECTION_BUS, args=(), notify=_sync_limit_selection)
+
+
 def _visible(project, obj):
     if not project.preview_enabled:
         return False
     category = {
         properties.PREVIEW_CHAIN_CURVE: project.preview_show_chains,
+        properties.PREVIEW_SEGMENT_CAPSULE: project.preview_show_segment_capsules,
         properties.PREVIEW_NODE_RADIUS: project.preview_show_nodes,
         properties.PREVIEW_NODE_LIMIT: project.preview_show_limits,
         properties.PREVIEW_NODE_LIMIT_AXIS: project.preview_show_limits,
@@ -725,6 +838,13 @@ def _visible(project, obj):
             node, chain = found
             if len(chain.nodes) > 1 and chain.nodes[1].uuid == node.uuid:
                 category = project.preview_show_driver_limits
+        if project.preview_limit_scope != "ALL":
+            selected_chain, selected_node = limit_edit_selection(project)
+            if selected_chain is None or obj.get(DATA_CHAIN_KEY, "") != selected_chain.uuid:
+                return False
+            if project.preview_limit_scope == "NODE" and (
+                    selected_node is None or obj.hd2pb_entity_uuid != selected_node.uuid):
+                return False
     if not category:
         return False
     isolated = _effective_isolation_uuid(project)
@@ -740,6 +860,14 @@ def _style_node_proxy(obj, project):
         obj.hide_viewport = chain is None or chain.uuid != isolated
 
 
+def _set_preview_visibility(obj, project):
+    restore_selection = (obj.hide_viewport and obj == bpy.context.view_layer.objects.active
+                         and _limit_active_selected(obj))
+    obj.hide_viewport = not _visible(project, obj)
+    if restore_selection and not obj.hide_viewport:
+        obj.select_set(True)
+
+
 def _style_object(obj, project):
     variant = _expected_material_variant(
         project,
@@ -749,7 +877,7 @@ def _style_object(obj, project):
     )
     color = _kind_color(project, obj.hd2pb_preview_kind, variant)
     obj.color = color
-    obj.hide_viewport = not _visible(project, obj)
+    _set_preview_visibility(obj, project)
     obj.hide_render = True
     obj.show_wire = obj.hd2pb_preview_kind == properties.PREVIEW_NODE_LIMIT
     obj.show_all_edges = obj.hd2pb_preview_kind == properties.PREVIEW_NODE_LIMIT
@@ -914,6 +1042,8 @@ def _sync_geometry_nodes(obj, spec, material):
 
 def _expected_gn_kind(project, obj):
     kind = obj.hd2pb_preview_kind
+    if kind == properties.PREVIEW_SEGMENT_CAPSULE:
+        return "SEGMENT"
     if kind == properties.PREVIEW_CHAIN_CURVE:
         return "CHAIN"
     if kind == properties.PREVIEW_CHAIN_LINK:
@@ -1255,6 +1385,21 @@ def _two_point_hook_curve(owner, node_a, node_b):
     )
 
 
+def _segment_spec(owner, chain, index):
+    if index not in properties.patch_segments(chain):
+        return None
+    a, b = chain.nodes[index - 1], chain.nodes[index]
+    return PreviewSpec("SEGMENT", curve=_two_point_hook_curve(owner, a, b),
+                       inputs=(("Radius", a.radius), ("End Radius", b.radius)),
+                       hook_bones=(a.bone_name, b.bone_name))
+
+
+def _sync_segment(index, controller, chain, i):
+    node = chain.nodes[i]
+    _sync_spec(index, properties.ENTITY_NODE, node.uuid, properties.PREVIEW_SEGMENT_CAPSULE,
+               controller, f"链段 {i} · {node.bone_name}", _segment_spec(index["owner"], chain, i), chain.uuid)
+
+
 def _chain_link_spec(owner, project, link):
     _chain_a, node_a, _chain_b, node_b = _chain_link_endpoints(project, link)
     return PreviewSpec(
@@ -1469,6 +1614,9 @@ def _collider_endpoint_objects(owner, project, collider_uuid):
 
 
 def _style_collider_endpoint(obj, project):
+    kind = properties.PREVIEW_COLLIDER_ENDPOINT
+    variant = _expected_material_variant(project, properties.ENTITY_COLLIDER, obj.hd2pb_entity_uuid, kind)
+    obj.color = _kind_color(project, kind, variant)
     obj.hide_render = True
     obj.hide_select = True
     obj.empty_display_type = "PLAIN_AXES"
@@ -1621,6 +1769,11 @@ def stage_chain_previews(
             stage,
             chain_uuid=chain.uuid,
         )
+        segment = _segment_spec(owner, chain, index)
+        if segment is not None:
+            _new_preview_object(collection, chain_controller, owner, project, properties.ENTITY_NODE,
+                                node.uuid, properties.PREVIEW_SEGMENT_CAPSULE, f"链段 {index} · {node.bone_name}",
+                                segment, stage, chain_uuid=chain.uuid)
         limit_spec = _limit_spec(owner, chain, index, project.preview_limit_cone_height)
         if limit_spec is not None:
             axis = _new_limit_axis_object(
@@ -1896,7 +2049,7 @@ def apply_project_style(owner, index=None):
             kind,
         )
         material = required_materials[(kind, variant)]
-        _assign_preview_material(obj, material)
+        _assign_preview_material(obj, material, index)
         _style_object(obj, project)
         if kind in {
             properties.PREVIEW_CHAIN_CURVE,
@@ -1915,6 +2068,7 @@ def apply_project_style(owner, index=None):
     for materials in tuple(index["materials"].values()):
         for material in tuple(set(materials)):
             if material.users == 0 and _id_exists(material, bpy.data.materials):
+                materials.remove(material)
                 bpy.data.materials.remove(material)
     for collider in project.colliders:
         for endpoint in _collider_endpoint_objects(owner, project, collider.uuid):
@@ -2022,7 +2176,7 @@ def _ensure_index_material(index, kind, variant=""):
     return material
 
 
-def _assign_preview_material(obj, material):
+def _assign_preview_material(obj, material, index):
     """原位切换 Curve 槽位与 GN Material socket，不触碰其他投影身份。"""
 
     current = obj.data.materials[0]
@@ -2036,6 +2190,8 @@ def _assign_preview_material(obj, material):
         obj.data.materials[0] = current
         preview_nodes.set_modifier_inputs(modifier, {"Material": current})
         raise
+    index["material_local_users"][material.as_pointer()] = material.users
+    index["material_local_users"][current.as_pointer()] = current.users
     return True
 
 
@@ -2171,9 +2327,12 @@ def _sync_spec(index, entity_type, entity_uuid, kind, controller, name, spec, ch
             )
         return
     obj = matches[0]
-    _validate_preview_for_update(index, obj, allow_material_variant_mismatch=True)
+    previous = _validate_preview_for_update(index, obj, allow_material_variant_mismatch=True)
     material = material or _ensure_index_material(index, kind, variant)
-    _assign_preview_material(obj, material)
+    if _assign_preview_material(obj, material, index) and not previous.users:
+        old_key = (kind, previous.get(DATA_MATERIAL_VARIANT_KEY, ""))
+        index["materials"][old_key].remove(previous)
+        bpy.data.materials.remove(previous)
     if list(obj.users_collection) != list(controller.users_collection):
         raise ownership.HD2PBError(f"{_KIND_LABELS[kind]}集合损坏；请修复编辑投影")
     set_display_name(
@@ -2190,6 +2349,7 @@ def _sync_spec(index, entity_type, entity_uuid, kind, controller, name, spec, ch
         material,
         sync_hooks=(
             kind in {
+                properties.PREVIEW_SEGMENT_CAPSULE,
                 properties.PREVIEW_CHAIN_CURVE,
                 properties.PREVIEW_CHAIN_LINK,
                 properties.PREVIEW_LINK_COLLISION,
@@ -2321,6 +2481,12 @@ def refresh_entity(owner, entity_type, entity_uuid, index=None, aspects=None):
                         )
         if ASPECT_ALL in aspects or ASPECT_STYLE in aspects:
             apply_project_style(owner, index)
+        elif ASPECT_LIMIT_VISIBILITY in aspects:
+            for key, matches in index["previews"].items():
+                if key[2] in {properties.PREVIEW_NODE_LIMIT, properties.PREVIEW_NODE_LIMIT_AXIS}:
+                    for obj in matches:
+                        _validate_preview_for_update(index, obj)
+                        _set_preview_visibility(obj, project)
         return
     entity, parent = result
     if entity_type == properties.ENTITY_PROFILE:
@@ -2349,12 +2515,19 @@ def refresh_entity(owner, entity_type, entity_uuid, index=None, aspects=None):
                 _chain_spec(owner, project, entity),
                 entity.uuid,
             )
+            for i in range(1, len(entity.nodes)):
+                _sync_segment(index, controller, entity, i)
         else:
             _rename_preview(index, key, preview_name)
         return
     if entity_type == properties.ENTITY_NODE:
         chain = parent
         node_index = next(index for index, node in enumerate(chain.nodes) if node.uuid == entity_uuid)
+        if ASPECT_RADIUS in aspects and chain.patch_segments_enabled:
+            chain_controller = _single_controller(index, properties.ENTITY_CHAIN, chain.uuid)
+            for i in (node_index, node_index + 1):
+                if i in properties.patch_segments(chain):
+                    _sync_segment(index, chain_controller, chain, i)
         if node_index == 0:
             # nodes[0] 是没有任何 3D/Outliner 投影的内部固定锚点。
             return
@@ -2700,6 +2873,9 @@ def preview_issues(owner):
             expected[
                 (properties.ENTITY_NODE, node.uuid, properties.PREVIEW_NODE_RADIUS)
             ] = ((properties.ENTITY_NODE, node.uuid), chain.uuid, "")
+            if node_index in properties.patch_segments(chain):
+                expected[(properties.ENTITY_NODE, node.uuid, properties.PREVIEW_SEGMENT_CAPSULE)] = (
+                    (properties.ENTITY_CHAIN, chain.uuid), chain.uuid, "")
             if node.limit_kind != "NONE":
                 expected[
                     (properties.ENTITY_NODE, node.uuid, properties.PREVIEW_NODE_LIMIT_AXIS)
@@ -2873,6 +3049,10 @@ def preview_issues(owner):
                 chain = chains_by_uuid.get(key[1])
                 if chain is not None:
                     issues.extend(_chain_hook_issues(obj, owner, chain))
+            elif key[2] == properties.PREVIEW_SEGMENT_CAPSULE:
+                node, chain = ownership.find_entity(project, properties.ENTITY_NODE, key[1])
+                i = next(i for i, n in enumerate(chain.nodes) if n.uuid == node.uuid)
+                issues.extend(_chain_hook_issues(obj, owner, expected_bones=(chain.nodes[i-1].bone_name, node.bone_name)))
             elif key[2] == properties.PREVIEW_CHAIN_LINK:
                 link = links_by_uuid.get(key[1])
                 if link is not None:
@@ -2966,7 +3146,10 @@ def preview_issues(owner):
         ):
             issues.append(f"存在旧版 Mesh 预览数据“{data.name}”；请修复实体预览")
     object_data = {obj.data for obj in exact_objects if obj.data is not None}
+    retired_data = {obj.data for obj in index["retired"]}
     for data in tagged_data:
+        if data in retired_data:
+            continue
         if data not in object_data:
             issues.append(f"存在未被预览对象使用的生成几何“{data.name}”")
         if data.users != sum(1 for obj in exact_objects if obj.data == data):
@@ -3001,6 +3184,8 @@ def preview_issues(owner):
                 f"{_KIND_LABELS[kind]}（{label}）分类材质应有 1 个，当前为 {len(matches)} 个"
             )
     for material in tagged_materials:
+        if material.get(DATA_KIND_KEY) == RETIRED_PREVIEW_KIND:
+            continue
         owned_users = material_reference_count(
             exact_objects,
             material,
@@ -3205,6 +3390,7 @@ def _flush_entries(entries):
 def _timer_callback():
     if not _REGISTERED or _DATA_CHANGING:
         return None
+    _sync_limit_selection()
     _resume_visible_updates()
     remaining = _DEADLINE - time.monotonic()
     if remaining > 0.0:
@@ -3245,6 +3431,7 @@ def _cancel_register_scan():
 def flush_now():
     """测试/显式工具入口：立即刷新当前 dirty 集，不等待定时窗口。"""
 
+    _sync_limit_selection()
     if bpy.app.timers.is_registered(_timer_callback):
         bpy.app.timers.unregister(_timer_callback)
     _resume_visible_updates()
@@ -3275,7 +3462,7 @@ def discard_owner_updates(owner, project_uuid=""):
 
 
 def _reset_runtime_queue():
-    global _DEADLINE
+    global _DEADLINE, _LIMIT_SELECTION
     _cancel_register_scan()
     if bpy.app.timers.is_registered(_timer_callback):
         bpy.app.timers.unregister(_timer_callback)
@@ -3283,6 +3470,7 @@ def _reset_runtime_queue():
     _DEFERRED.clear()
     _REST_SIGNATURES.clear()
     _REST_PENDING.clear()
+    _LIMIT_SELECTION = ()
     _DEADLINE = 0.0
 
 
@@ -3291,6 +3479,7 @@ def _load_pre(_unused):
     global _DATA_CHANGING
     _DATA_CHANGING = False
     _reset_runtime_queue()
+    bpy.msgbus.clear_by_owner(_LIMIT_SELECTION_BUS)
     _KNOWN_OWNERS.clear()
     try:
         from . import controllers, operators
@@ -3307,6 +3496,7 @@ def _load_post(_unused):
     _DATA_CHANGING = False
     # 这里只重建 owner 注册表并恢复 derived 显示样式；不创建、删除或迁移 canonical。
     _cancel_register_scan()
+    _subscribe_limit_selection()
     _rebuild_known_owners(queue_style=True)
 
 
@@ -3341,6 +3531,10 @@ def _rebuild_known_owners(*, queue_style):
                 # Canonical data stays read-only; no collection/node-group rebuild.
                 from . import binding
                 preview_index = build_project_index(owner)
+                for obj in preview_index["retired"]:
+                    obj.hide_viewport = True
+                    obj.hide_render = True
+                    obj.hide_select = True
                 for chain in project.chains:
                     for node in list(chain.nodes)[1:]:
                         axes = preview_index["previews"].get(
@@ -3379,6 +3573,7 @@ def _undo_redo_post(_unused):
 def _depsgraph_update_post(_scene, depsgraph):
     if _FLUSHING or not _REGISTERED or _DATA_CHANGING:
         return
+    _sync_limit_selection()
     # ``depsgraph.updates`` 在交互式 Pose 编辑中通常返回 evaluated ID；其
     # ``as_pointer()`` 与 ``bpy.data.objects`` 中的原始 owner 不同。统一还原到
     # ``id.original``，并同时接受 owner Object/Armature datablock 更新；后者是
@@ -3457,10 +3652,12 @@ def register():
         raise RuntimeError("物理骨预览运行时仍持有 Blender handler 或 timer 状态")
     appended = []
     try:
+        _subscribe_limit_selection()
         for handlers, callback in _HANDLERS:
             handlers.append(callback)
             appended.append((handlers, callback))
     except Exception:
+        bpy.msgbus.clear_by_owner(_LIMIT_SELECTION_BUS)
         for handlers, callback in reversed(appended):
             if callback in handlers:
                 handlers.remove(callback)
@@ -3472,6 +3669,7 @@ def register():
 def unregister():
     global _REGISTERED, _DATA_CHANGING
     _DATA_CHANGING = False
+    bpy.msgbus.clear_by_owner(_LIMIT_SELECTION_BUS)
     errors = []
     try:
         _reset_runtime_queue()

@@ -19,6 +19,8 @@ _FIELDS = {kind: (field, default) for kind, field, default in DISPLAY_CATEGORIES
 
 def xray(project, kind):
     """角限参考轴和胶囊端点沿用所属实体的穿透设置。"""
+    if kind == P.PREVIEW_SEGMENT_CAPSULE:
+        kind = P.PREVIEW_CHAIN_CURVE
     if kind == P.PREVIEW_NODE_LIMIT_AXIS:
         kind = P.PREVIEW_NODE_LIMIT
     elif kind == P.PREVIEW_COLLIDER_ENDPOINT:

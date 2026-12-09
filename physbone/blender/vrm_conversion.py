@@ -232,19 +232,20 @@ def _convert_direct(owner, filepath, *, consumers=...):
                 for key, value in values.items():
                     if key not in ('name', 'bone'):
                         setattr(collider, key, value)
+                properties.capture_collider_origin(collider)
             project.new_chain_profile_uuid = project.profiles[-len(plan['chains'])].uuid
             issues = ownership.canonical_issues(owner)
             if issues:
                 raise ConversionError('；'.join(issues[:5]))
             # Shared authoring projects are not a single Unit wire palette.
             # AQSDK partitions by actual mesh consumers after Batch KEEP.
+            from ..core.format_v1 import GAME_BONE_CAPACITY
             from .adapter_v1 import authoring_document_from_object
             required_count = len(authoring_document_from_object(owner)['bones'])
             plan['report']['authoring_physics_bones'] = required_count
-            if required_count > 256:
+            if required_count > GAME_BONE_CAPACITY:
                 plan['report']['approximations'].append(
-                    f'共享项目含 {required_count} 根物理相关骨；整项目单次预览超过 256 骨上限。'
-                    '需按部位整理后预览/保存，每个最终 Unit 仍须通过原有骨数与槽位检查。')
+                    f'共享项目含 {required_count} 根物理相关骨；每个最终导出 Unit 须分别通过游戏骨数与槽位检查。')
             plan['report']['source_filename'] = Path(filepath).name
             # Hash only the parsed JSON, never read a potentially huge GLB BIN.
             plan['report']['source_json_sha256'] = hashlib.sha256(

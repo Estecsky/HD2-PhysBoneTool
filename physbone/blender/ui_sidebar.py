@@ -5,6 +5,7 @@ from __future__ import annotations
 from bpy.types import Menu, Panel, UIList, UI_UL_list
 
 from . import ownership, properties, motion_preview, pose_drivers
+from .authoring_ui_ops import draw_limit_edit_controls
 import importlib
 
 if "_version" in globals():
@@ -435,6 +436,7 @@ class HD2PB_PT_sidebar_object(Panel):
             text="移除当前 / 所选骨链角限…",
             icon="X",
         )
+        draw_limit_edit_controls(layout, project)
         lists = layout.box()
         lists.label(text="项目内容导航（列表默认折叠）", icon="OUTLINER")
         _draw_collapsible_list(
@@ -466,6 +468,9 @@ class HD2PB_PT_sidebar_object(Panel):
             remove_label="删除当前物理骨链",
             empty_hint="还没有物理骨链；请切换到姿态模式从骨骼创建",
         )
+        if project.show_chain_list and 0 <= project.chain_index < len(project.chains):
+            from .ui_object import draw_chain_contacts
+            draw_chain_contacts(lists, project, project.chains[project.chain_index])
         _draw_collapsible_list(
             lists,
             project,
@@ -479,6 +484,7 @@ class HD2PB_PT_sidebar_object(Panel):
             remove_label="删除当前链组连接",
             empty_hint="还没有链组连接；请在物体模式恰好选择两个正式骨链曲线",
         )
+        lists.operator("hd2pb.create_dynamic_colliders_between_chains", icon="META_CAPSULE")
         link_actions = lists.column(align=True)
         link_actions.operator(
             "hd2pb.add_chain_link",
@@ -554,8 +560,9 @@ class HD2PB_PT_sidebar_object_preview(Panel):
         motion = layout.box()
         motion.label(text="同求解器动作预览", icon="PHYSICS")
         motion.prop(project, "motion_preview_show_armature")
+        motion_preview.draw_builtin_controls(motion, project)
         if motion_preview.active():
-            motion.operator("hd2pb.motion_preview_stop", icon="PAUSE")
+            motion_preview.draw_playback_controls(motion)
         else:
             row = motion.row(align=True)
             row.operator("hd2pb.motion_preview_start", text="当前动画", icon="PLAY").test_motion = False
@@ -607,17 +614,21 @@ class HD2PB_PT_sidebar_object_preview(Panel):
         visibility.prop(project, "preview_show_node_names")
         visibility.prop(project, "preview_show_collider_names")
         visibility.prop(project, "preview_allow_collider_transform")
+        visibility.prop(project, "preview_show_segment_capsules")
         layout.separator()
         layout.prop(project, "preview_chain_color")
+        layout.prop(project, "preview_segment_chain_color")
+        layout.prop(project, "preview_segment_capsule_color")
         layout.prop(project, "preview_node_color")
         layout.prop(project, "preview_limit_color")
         layout.prop(project, "preview_collider_color")
+        layout.prop(project, "preview_dynamic_collider_color")
         layout.prop(project, "preview_chain_link_color")
         layout.prop(project, "preview_link_collision_color")
         layout.prop(project, "preview_curve_radius")
         layout.prop(project, "preview_limit_cone_height")
         layout.prop(project, "preview_plane_size")
-        show_all = layout.operator("hd2pb.preview_isolate", text="显示全部启用的预览", icon="HIDE_OFF")
+        show_all = layout.operator("hd2pb.preview_isolate", text="清除预览隔离", icon="HIDE_OFF")
         show_all.action = "SHOW_ALL"
         layout.operator("hd2pb.refresh_preview", text="修复损坏的实体预览", icon="FILE_REFRESH")
         layout.operator("hd2pb.show_validation_report", text="打开完整检查列表", icon="VIEWZOOM")
@@ -829,24 +840,18 @@ class HD2PB_PT_sidebar_pose(Panel):
         collider_operator.kind = project.pose_collider_kind
         dynamic = collider_box.row()
         dynamic.scale_y = 1.2
-        dynamic.enabled = bool(
-            active is not None
-            and len(selected_pose_bones) == 1
-            and active == selected_pose_bones[0]
-            and project.pose_collider_kind in {"SPHERE", "CAPSULE"}
-        )
+        simulated = ownership.simulated_bone_names(project)
+        dynamic.enabled = (create_collider.enabled and
+                           all(bone.name in simulated for bone in selected_pose_bones))
+        create_collider.enabled = (create_collider.enabled and
+                                   all(bone.name not in simulated for bone in selected_pose_bones))
         dynamic_operator = dynamic.operator(
             "hd2pb.create_dynamic_collider_from_bone",
-            text="从活动模拟骨创建动态碰撞体",
+            text="从选中物理节点创建动态碰撞体",
             icon="PHYSICS",
         )
-        dynamic_operator.kind = (
-            project.pose_collider_kind
-            if project.pose_collider_kind in {"SPHERE", "CAPSULE"}
-            else "SPHERE"
-        )
-        collider_box.label(text="静态入口支持一或两根固定骨；双选时自动创建两端胶囊", icon="INFO")
-        collider_box.label(text="动态碰撞体只支持球形或胶囊")
+        dynamic_operator.kind = project.pose_collider_kind
+        collider_box.label(text="双选时创建胶囊，活动骨是终点", icon="INFO")
 
         extra = layout.box()
         extra.label(text="额外工具", icon="TOOL_SETTINGS")

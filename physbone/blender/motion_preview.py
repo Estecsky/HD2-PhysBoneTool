@@ -1,4 +1,4 @@
-"""Side-by-side skinned motion preview, backed by the game's native solver.
+"""Side-by-side skinned motion preview using the asset's game solver.
 
 Only session-owned copies are posed. The source rest rig, mesh, weights,
 constraints and animation are never modified; save/load/undo/unregister stop
@@ -12,12 +12,12 @@ import uuid
 
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty
+from bpy.props import BoolProperty, StringProperty
 from bpy.types import Operator
 from mathutils import Matrix, Vector
 
-from ..core.native_preview import NativePreview, PreviewError
-from . import adapter_v1, ownership, pose_drivers
+from ..core.native_preview import open_motion_preview, PreviewError
+from . import adapter_v1, builtin_animation, ownership, pose_drivers, sdk_animation
 
 if globals().get('_REGISTERED'):
     unregister()
@@ -50,9 +50,31 @@ def _object_scale(owner):
     return scale
 
 
-def _document(owner):
+def _document(owner, *, use_pose_drivers):
     scale = _object_scale(owner)
-    document = adapter_v1.preview_document_from_object(owner)
+    pose_document = None
+    if use_pose_drivers and any(rule.enabled for rule in owner.data.hd2pb_project.pose_drivers):
+        pose_document = adapter_v1.clothing_pose_document(owner)
+    if pose_document:
+        drivers = owner.data.hd2pb_project.pose_drivers
+        manual = {rule.target_bone: rule for rule in drivers if rule.enabled and rule.use_manual_input}
+        if manual:
+            rest = {bone.name: bone.matrix_local for bone in owner.data.bones}
+            for row in pose_document["rules"]:
+                rule = manual.get(row["target"])
+                if rule is None:
+                    continue
+                # Preview sliders override the inputs of this temporary program only.
+                _, _, output = pose_drivers.rule_response(owner, rule, rest)
+                row["combination"] = "SINGLE"
+                row.pop("secondary", None)
+                for i, axis in enumerate(row["axes"]):
+                    value = list(output) if i == 0 else [0., 0., 0.]
+                    axis["points"] = [[-180., value], [180., value]]
+                    if "interpolation" in axis:
+                        axis["interpolation"] = "LINEAR"
+                    axis.pop("tangents", None)
+    document = adapter_v1.preview_document_from_object(owner, pose_document)
     # Uniform object scale is baked in the temporary physical geometry only.
     # The display copy retains source scale; output translations are unscaled.
     if abs(scale - 1.) > 1.e-7:
@@ -79,14 +101,17 @@ def _signature(owner):
 
 
 class Session:
-    def __init__(self, owner, *, test_motion=False, library_path=None, cache_root=None,
-                 target_only=False, use_pose_drivers=False):
+    def __init__(self, owner, *, test_motion=False, cache_root=None,
+                 target_only=False, use_pose_drivers=False, builtin_clip='', animation_data=None):
         self.owner = owner
         self.target_only = target_only
         self.use_pose_drivers = use_pose_drivers or target_only
         self.telemetry = {}
         self.test_motion = test_motion
-        self.library_path, self.cache_root = library_path, cache_root
+        self.builtin = builtin_animation.Sampler(
+            owner, builtin_clip, data=animation_data,
+            correct_gait=owner.data.hd2pb_project.motion_preview_gait) if builtin_clip else None
+        self.cache_root = cache_root
         self.tag = str(uuid.uuid4())
         self.objects = []
         self.mesh_sources = []
@@ -95,6 +120,10 @@ class Session:
         self.view_layer = bpy.context.view_layer
         self.native = None
         self.elapsed = 0.
+        self.animation_elapsed = 0.
+        self.animation_pose = None
+        self.animation_root = None
+        self.paused = False
         self.last_frame = None
         self.last_wall = time.monotonic()
         self.last_config_check = -1.
@@ -105,11 +134,11 @@ class Session:
         document = None
         self.scale = _object_scale(owner)
         if not target_only:
-            document, self.scale = _document(owner)
+            document, self.scale = _document(owner, use_pose_drivers=self.use_pose_drivers)
         self.digest = json.dumps(document, sort_keys=True, allow_nan=False)
         try:
             if not target_only:
-                self.native = NativePreview(document, library_path=library_path, cache_root=cache_root)
+                self.native = open_motion_preview(document, cache_root=cache_root)
             self.collection = bpy.data.collections.new("HD2 物理动作预览（临时，不导出）")
             self.collection[TAG] = self.tag
             bpy.context.scene.collection.children.link(self.collection)
@@ -170,6 +199,11 @@ class Session:
         if self.display.hide_get(view_layer=self.view_layer) != hidden:
             self.display.hide_set(hidden, view_layer=self.view_layer)
 
+    def set_paused(self, paused):
+        self.paused = paused
+        # Waiting while paused must not become simulation time on resume.
+        self.last_wall = time.monotonic()
+
     def step(self, seconds=None):
         owner = self.owner
         if owner.name not in bpy.data.objects or bpy.data.objects[owner.name] != owner:
@@ -177,50 +211,79 @@ class Session:
         if _signature(owner) != self.signature:
             raise PreviewError("骨架结构已更改，请重新开始动作预览")
         self._update_armature_visibility()
-        if owner.mode == 'EDIT': return
         now = time.monotonic()
+        if self.paused and not owner.data.hd2pb_project.motion_preview_pause_pose_only:
+            self.last_wall = now
+            return
+        if owner.mode == 'EDIT':
+            self.last_wall = now
+            return
+        previous_elapsed = self.elapsed
         if seconds is None:
-            self.elapsed += max(0., min(.1, now - self.last_wall))
+            # The game receives the full frame delta. Its own fixed-step and
+            # long-gap reset thresholds must also see a slow Blender frame.
+            self.elapsed += max(0., now - self.last_wall)
         else:
             if seconds < self.elapsed and self.native: self.native.reset()
             self.elapsed = seconds
+        if not self.paused:
+            self.animation_elapsed = max(0., self.animation_elapsed + self.elapsed - previous_elapsed)
         self.last_wall = now
         if self.elapsed - self.last_config_check >= .2 or seconds is not None:
+            if self.builtin and self.builtin.rest_signature(owner) != self.builtin.signature:
+                raise PreviewError('预览期间 Rest 骨架已更改，请重新开始动画预览')
             if not self.target_only:
-                document, scale = _document(owner)
+                document, scale = _document(owner, use_pose_drivers=self.use_pose_drivers)
                 digest = json.dumps(document, sort_keys=True, allow_nan=False)
                 if digest != self.digest:
-                    replacement = NativePreview(document, library_path=self.library_path, cache_root=self.cache_root)
+                    replacement = open_motion_preview(document, cache_root=self.cache_root)
                     self.native.close()
                     self.native, self.digest, self.scale = replacement, digest, scale
+                    self.animation_pose = None
             else:
                 self.scale = _object_scale(owner)
-            if self.use_pose_drivers:
+            if self.use_pose_drivers and not self.paused:
                 driver_digest = pose_drivers.configuration(owner)
                 if driver_digest != self.driver_digest:
                     if self.native: self.native.reset()
                     self.driver_digest = driver_digest
             self.last_config_check = self.elapsed
-        frame = bpy.context.scene.frame_current_final
-        if self.last_frame is not None and (frame < self.last_frame or frame - self.last_frame > 2):
-            if self.native: self.native.reset()
-        self.last_frame = frame
-        evaluated = owner.evaluated_get(bpy.context.evaluated_depsgraph_get())
-        original = {bone.name: bone.matrix.copy() for bone in evaluated.pose.bones}
-        if self.use_pose_drivers:
-            original, self.telemetry = pose_drivers.evaluate(owner, original)
-        root = owner.matrix_world.to_quaternion().to_matrix().to_4x4()
-        root.translation = owner.matrix_world.translation
-        if self.test_motion:
-            root = root @ Matrix.Rotation(.12 * math.sin(self.elapsed * 2), 4, 'Z')
-            root.translation += Vector((.12 * math.sin(self.elapsed * 2.4), 0, .025 * math.sin(self.elapsed * 4.8)))
+        if not self.paused or self.animation_pose is None:
+            frame = bpy.context.scene.frame_current_final
+            if not self.builtin and self.last_frame is not None and (frame < self.last_frame or frame - self.last_frame > 2):
+                if self.native: self.native.reset()
+            self.last_frame = frame
+            if self.builtin:
+                # Animation loops independently of the continuous physics clock.
+                original = self.builtin.sample(self.animation_elapsed % self.builtin.duration)
+            else:
+                evaluated = owner.evaluated_get(bpy.context.evaluated_depsgraph_get())
+                original = {bone.name: bone.matrix.copy() for bone in evaluated.pose.bones}
+            if self.use_pose_drivers and not (self.native and self.native.definition['rules']):
+                original, self.telemetry = pose_drivers.evaluate(owner, original)
+            root = owner.matrix_world.to_quaternion().to_matrix().to_4x4()
+            root.translation = owner.matrix_world.translation
+            if self.test_motion:
+                root = root @ Matrix.Rotation(.12 * math.sin(self.animation_elapsed * 2), 4, 'Z')
+                root.translation += Vector((.12 * math.sin(self.animation_elapsed * 2.4), 0,
+                                            .025 * math.sin(self.animation_elapsed * 4.8)))
+            # Keep the last pre-physics target, including pose drivers and root
+            # motion. Feeding back the simulated display would move the anchors.
+            self.animation_pose = original
+            self.animation_root = root
+        else:
+            original = self.animation_pose
+            root = self.animation_root
         physical, status = {}, 0
         if self.native:
-            # Apply target rules once, before the existing native solver. Its
-            # fallback receives the same target, not the uncorrected animation.
+            # The game owns both V1 and V2 rule application and physics.
             matrices, status = self.native.step(_packed(root),
                 [_packed(original[name], self.scale) for name in self.native.names], self.elapsed)
             physical = {name: _unpacked(row, self.scale) for name, row in zip(self.native.names, matrices)}
+            if self.use_pose_drivers and self.native.definition['rules']:
+                observed = {**original, **physical} if self.native.definition.get('poseVersion') == 2 else original
+                self.telemetry = {rule.target_bone: pose_drivers.rule_response(owner, rule, observed)
+                                  for rule in owner.data.hd2pb_project.pose_drivers if rule.enabled}
         desired = {}
         for bone in owner.data.bones:
             name = bone.name
@@ -245,6 +308,7 @@ class Session:
         return status
 
     def close(self):
+        self.animation_pose = self.animation_root = None
         if self.native:
             self.native.close()
             self.native = None
@@ -327,12 +391,19 @@ def _timer():
         _cleanup_orphans()
     if _SESSION:
         try:
-            status = _SESSION.step()
-            _MESSAGE = ({2: "本帧全局约束冲突，全部退回动画；请检查碰撞体和角限",
-                         3: "本帧局部约束冲突：相关链组退回动画，其他链保持物理"}.get(
-                        status, "运行中：仅看衣物目标（无物理）" if _SESSION.target_only else
-                        ("运行中：衣物目标 + 现有物理（仅预览）" if _SESSION.use_pose_drivers else
-                         "运行中：参数修改自动重载；源工程未改动")))
+            _SESSION.step()
+            if _SESSION.paused:
+                if _SESSION.owner.data.hd2pb_project.motion_preview_pause_pose_only:
+                    _MESSAGE = '姿态已暂停：物理模拟继续运行' if _SESSION.native else '姿态已暂停（无物理）'
+                else:
+                    _MESSAGE = '已暂停：保留当前姿态与物理状态'
+            else:
+                _MESSAGE = (
+                    "运行中：仅看衣物目标（无物理）" if _SESSION.target_only else
+                    ("运行中：衣物目标 + 现有物理（仅预览）" if _SESSION.use_pose_drivers else
+                     "运行中：参数修改自动重载；源工程未改动"))
+            if _SESSION.builtin:
+                _MESSAGE += ' · ' + _SESSION.builtin.label
             for screen in bpy.data.screens:
                 for area in screen.areas:
                     if area.type == 'VIEW_3D': area.tag_redraw()
@@ -400,6 +471,24 @@ def unregister():
     _REGISTERED = False
 
 
+def _start_session(owner, **options):
+    global _SESSION, _MESSAGE
+    ownership.ensure_authoring_owner(owner)
+    stop()
+    _cleanup_orphans()
+    _ensure_timer()
+    try:
+        _SESSION = Session(owner, **options)
+        _SESSION.step(0.)
+        _MESSAGE = '已开始衣物姿态预览（临时副本不导出）' if (
+            _SESSION.use_pose_drivers or _SESSION.target_only) else '已开始同求解器动作预览'
+        if _SESSION.builtin:
+            _MESSAGE = '已开始：' + _SESSION.builtin.label + '（按独立骨架适配）'
+    except BaseException:
+        stop()
+        raise
+
+
 class HD2PB_OT_motion_preview_start(Operator):
     bl_idname = 'hd2pb.motion_preview_start'
     bl_label = '开始同求解器动作预览'
@@ -407,20 +496,15 @@ class HD2PB_OT_motion_preview_start(Operator):
     test_motion: BoolProperty(name='内置转身/起停驱动', default=False)
     target_only: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     use_pose_drivers: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    builtin_clip: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
 
     def execute(self, context):
         global _SESSION, _MESSAGE
         try:
             owner = ownership.project_owner(context)
             if owner is None: raise PreviewError('请选择物理骨项目')
-            ownership.ensure_authoring_owner(owner)
-            stop()
-            _cleanup_orphans()
-            _ensure_timer()
-            _SESSION = Session(owner, test_motion=self.test_motion,
-                               target_only=self.target_only, use_pose_drivers=self.use_pose_drivers)
-            _SESSION.step(0.)
-            _MESSAGE = '已开始衣物姿态预览（临时副本不导出）' if self.use_pose_drivers or self.target_only else '已开始同求解器动作预览'
+            _start_session(owner, test_motion=self.test_motion, target_only=self.target_only,
+                           use_pose_drivers=self.use_pose_drivers, builtin_clip=self.builtin_clip)
             return {'FINISHED'}
         except Exception as exc:
             stop()
@@ -429,13 +513,108 @@ class HD2PB_OT_motion_preview_start(Operator):
             return {'CANCELLED'}
 
 
+class HD2PB_OT_motion_preview_toggle_pause(Operator):
+    bl_idname = 'hd2pb.motion_preview_toggle_pause'
+    bl_label = '暂停 / 恢复预览'
+    bl_description = '暂停或继续当前预览；开启“仅暂停姿态”时物理继续模拟'
+
+    @classmethod
+    def poll(cls, _context):
+        return active()
+
+    def execute(self, _context):
+        global _MESSAGE
+        _SESSION.set_paused(not _SESSION.paused)
+        _MESSAGE = '已暂停播放' if _SESSION.paused else '已恢复播放'
+        return {'FINISHED'}
+
+
 class HD2PB_OT_motion_preview_stop(Operator):
     bl_idname = 'hd2pb.motion_preview_stop'
     bl_label = '结束并清理动作预览'
+    bl_description = '结束当前预览并清理临时副本'
 
     def execute(self, _context):
         stop()
         return {'FINISHED'}
 
 
-CLASSES = (HD2PB_OT_motion_preview_start, HD2PB_OT_motion_preview_stop)
+class HD2PB_OT_motion_preview_import_sdk(Operator):
+    bl_idname = 'hd2pb.motion_preview_import_sdk'
+    bl_label = '从 SDK 导入动画'
+    bl_description = '输入原版潜兵动画 ID，从已启用的 SDK 读取并适配当前骨架，在临时副本上预览'
+    animation_id: StringProperty(name='动画 ID', description='输入 SDK 中的十进制动画资源 ID')
+    with_physics: BoolProperty(name='同时预览物理模拟', default=True)
+    owner_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    project_uuid: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return ownership.project_owner(context) is not None
+
+    def invoke(self, context, _event):
+        owner = ownership.project_owner(context)
+        self.owner_name = owner.name
+        self.project_uuid = owner.data.hd2pb_project.project_uuid
+        self.with_physics = bool(owner.data.hd2pb_project.chains)
+        return context.window_manager.invoke_props_dialog(self, width=440)
+
+    def draw(self, _context):
+        self.layout.prop(self, 'animation_id')
+        self.layout.prop(self, 'with_physics')
+        self.layout.label(text='需启用 AQSDK 并设置游戏 data 目录', icon='INFO')
+        self.layout.label(text='按当前独立骨架适配，循环预览')
+
+    def execute(self, context):
+        global _MESSAGE
+        try:
+            owner = bpy.data.objects.get(self.owner_name) if self.owner_name else ownership.project_owner(context)
+            if owner is None:
+                raise PreviewError('请选择物理骨项目')
+            ownership.ensure_authoring_owner(owner)
+            project = owner.data.hd2pb_project
+            if self.project_uuid and project.project_uuid != self.project_uuid:
+                raise PreviewError('物理项目已改变，请重新打开动画导入窗口')
+            if self.with_physics and not project.chains:
+                raise PreviewError('当前项目没有物理骨链，请取消“同时预览物理模拟”')
+            data = sdk_animation.load_clip(context, self.animation_id)
+            # Complete input validation before replacing a running preview.
+            builtin_animation.Sampler(owner, 'SDK', data=data)
+            _start_session(owner, builtin_clip='SDK', animation_data=data,
+                           target_only=not self.with_physics, use_pose_drivers=True)
+            return {'FINISHED'}
+        except Exception as exc:
+            _MESSAGE = str(exc)
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+
+CLASSES = (HD2PB_OT_motion_preview_start, HD2PB_OT_motion_preview_toggle_pause,
+           HD2PB_OT_motion_preview_stop, HD2PB_OT_motion_preview_import_sdk)
+
+
+def draw_playback_controls(layout):
+    if not active():
+        return
+    layout.prop(_SESSION.owner.data.hd2pb_project, 'motion_preview_pause_pose_only')
+    row = layout.row(align=True)
+    row.operator('hd2pb.motion_preview_toggle_pause',
+                 text='恢复播放' if _SESSION.paused else '暂停',
+                 icon='PLAY' if _SESSION.paused else 'PAUSE')
+    row.operator('hd2pb.motion_preview_stop', text='结束预览', icon='X')
+
+
+def draw_builtin_controls(layout, project):
+    controls = layout.column()
+    controls.enabled = not active()
+    controls.prop(project, 'motion_preview_clip')
+    controls.prop(project, 'motion_preview_gait')
+    row = controls.row(align=True)
+    op = row.operator('hd2pb.motion_preview_start', text='预览动画', icon='PLAY')
+    op.builtin_clip, op.target_only, op.use_pose_drivers = project.motion_preview_clip, True, True
+    physics = row.column(align=True)
+    physics.enabled = bool(project.chains)
+    op = physics.operator('hd2pb.motion_preview_start', text='动画 + 物理', icon='PHYSICS')
+    op.builtin_clip, op.use_pose_drivers = project.motion_preview_clip, True
+    controls.operator('hd2pb.motion_preview_import_sdk', text='从 SDK 导入动画…', icon='IMPORT')
+    layout.label(text='按骨名与 Rest 适配；自定义骨随父级，循环原地播放')

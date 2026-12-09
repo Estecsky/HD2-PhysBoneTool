@@ -74,7 +74,7 @@ def frame_values(q):
 
 def reference_fields(owner, chain, index):
     node = chain.nodes[index]
-    if index == 0 or node.limit_kind == "NONE":
+    if index == 0 or node.limit_kind == "NONE" or getattr(node, "limit_follows_animation", False):
         return dict(reference_mode="ANIMATED_SEGMENT", reference_direction=[0, 1, 0],
                     reference_frame=[0, 0, 0, 1], limit_axis=list(node.limit_axis))
     q = resolve_frame(owner, chain, index)

@@ -26,7 +26,7 @@ ENTITY_NODE = "NODE"
 ENTITY_COLLIDER = "COLLIDER"
 ENTITY_CHAIN_LINK = "CHAIN_LINK"
 ENTITY_TYPES = frozenset({ENTITY_PROFILE, ENTITY_NODE, ENTITY_COLLIDER, ENTITY_CHAIN_LINK})
-NODE_DIRECTION_FIELDS = frozenset({"limit_axis", "limit_frame", "limit_frame_valid",
+NODE_DIRECTION_FIELDS = frozenset({"limit_axis", "limit_frame", "limit_frame_valid", "limit_follows_animation",
                                    "reference_mode", "reference_direction", "reference_frame"})
 
 PRESET_UNITS = {
@@ -162,6 +162,7 @@ def _validate_node(parameters: Mapping[str, object]) -> dict[str, object]:
     has_collision = bool(collision_fields.intersection(parameters))
     _exact_keys(parameters, expected | (reference_fields if has_reference else frozenset())
                 | (frame_fields if has_frame else frozenset())
+                | ({'limit_follows_animation'} if 'limit_follows_animation' in parameters else frozenset())
                 | (collision_fields if has_collision else frozenset()), "parameters")
     kind = _enum(parameters["limit_kind"], "parameters.limit_kind", _LIMIT_KINDS)
     axis = _vec3(parameters["limit_axis"], "parameters.limit_axis")
@@ -192,6 +193,8 @@ def _validate_node(parameters: Mapping[str, object]) -> dict[str, object]:
             100.0,
         ),
     }
+    if 'limit_follows_animation' in parameters:
+        result['limit_follows_animation'] = _boolean(parameters['limit_follows_animation'], 'parameters.limit_follows_animation')
     if has_frame:
         valid = _boolean(parameters['limit_frame_valid'], 'parameters.limit_frame_valid')
         raw_frame = parameters['limit_frame']

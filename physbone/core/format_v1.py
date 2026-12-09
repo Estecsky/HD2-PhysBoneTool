@@ -20,6 +20,8 @@ class Gate(ValueError):
 
 FNV_OFFSET = 14695981039346656037
 FNV_PRIME = 1099511628211
+GAME_BONE_CAPACITY = 256
+PREVIEW_BONE_CAPACITY = 4096
 
 
 def fnv1a64(data: bytes, seed: int = FNV_OFFSET) -> int:
@@ -69,10 +71,10 @@ def _basis3(value: object, where: str) -> tuple[float, ...] | None:
                  for index, component in enumerate(value))
 
 
-def _validated_bones(document: dict, palette_slots: int) -> tuple[list[dict], dict[str, dict]]:
+def _validated_bones(document: dict, palette_slots: int, capacity: int) -> tuple[list[dict], dict[str, dict]]:
     raw_bones = document.get("bones")
-    if not isinstance(raw_bones, list) or not 1 <= len(raw_bones) <= 256:
-        raise Gate("bones: 数量必须为 1..256")
+    if not isinstance(raw_bones, list) or not 1 <= len(raw_bones) <= capacity:
+        raise Gate(f"bones: 数量必须为 1..{capacity}")
     bones: list[dict] = []
     by_name: dict[str, dict] = {}
     slots: set[int] = set()
@@ -185,6 +187,10 @@ CAP_LOCAL_BEND = 1 << 7
 CAP_STRIP_LINKS = 1 << 8
 CAP_DUAL_ENDPOINT_CAPSULES = 1 << 9
 CAP_COLLISION_FILTERS = 1 << 10
+CAP_PATCH_SEGMENTS = 1 << 13
+CAP_TAIL_RECOVERY = 1 << 14
+CAP_DYNAMIC_FOLLOW = 1 << 15
+CHAIN_DYNAMIC_FOLLOW = struct.Struct("<f")
 KNOWN_CAPABILITIES = (
     CAP_LIMIT_REFERENCE_DIRECTION
     | CAP_LIMIT_REFERENCE_FRAME
@@ -197,12 +203,16 @@ KNOWN_CAPABILITIES = (
     | CAP_STRIP_LINKS
     | CAP_DUAL_ENDPOINT_CAPSULES
     | CAP_COLLISION_FILTERS
+    | CAP_PATCH_SEGMENTS
+    | CAP_TAIL_RECOVERY
+    | CAP_DYNAMIC_FOLLOW
 )
 
 CHAIN_FLAG_SEGMENT_CONTACTS = 1 << 0
 CHAIN_FLAG_SELF_CONTACTS = 1 << 1
 CHAIN_FLAG_ROOT_SWING = 1 << 2
 CHAIN_FLAG_LOCAL_BEND = 1 << 3
+CHAIN_FLAG_TAIL_RECOVERY = 1 << 4
 LINK_FLAG_STRIP = 1 << 0
 COLLIDER_FLAG_INSIDE = 1 << 0
 COLLIDER_FLAG_DYNAMIC_ATTACHMENT = 1 << 1
@@ -289,7 +299,6 @@ def _check_rest_limit(raw_joint: dict, joint_where: str, limit_kind: str,
 
 def _validate_colliders(document: dict, bones_by_name: dict[str, dict], simulated: set[str],
                         simulated_radii: list[tuple[int, int, float]]) -> list[dict]:
-    swinging_roots = {c['joints'][0]['bone'] for c in document['chains'] if c.get('root_swing', False)}
     raw_colliders = document.get("colliders", [])
     if not isinstance(raw_colliders, list) or len(raw_colliders) > 1024:
         raise Gate("colliders: 数量必须为 0..1024")
@@ -308,8 +317,6 @@ def _validate_colliders(document: dict, bones_by_name: dict[str, dict], simulate
         if kind not in {"SPHERE", "CAPSULE", "PLANE"}:
             raise Gate(f"{where}.kind: 不支持的碰撞体类型")
         bone_name = raw.get("bone", "")
-        if bone_name in swinging_roots:
-            raise Gate(f"{where}: 当前根骨摆动不支持附着碰撞体；身体避让体请附着固定父骨")
         dynamic = _strict_bool(raw.get("dynamic", False), f"{where}.dynamic")
         if bone_name:
             bone = bones_by_name.get(bone_name)
@@ -326,16 +333,16 @@ def _validate_colliders(document: dict, bones_by_name: dict[str, dict], simulate
                 raise Gate(f"{where}: Unit 根碰撞体不能声明 dynamic")
             palette_slot = -1
             name_hash = 0
-        if dynamic and kind == "PLANE":
-            raise Gate(f"{where}: 动态碰撞体只允许 SPHERE/CAPSULE")
         bone_b = raw.get("bone_b", "")
         _name64(bone_b, f"{where}.bone_b", allow_empty=True)
         slot_b = -1
         if bone_b:
-            if kind != "CAPSULE" or dynamic or not bone_name:
-                raise Gate(f"{where}: 双端胶囊必须绑定两根固定骨")
-            if bone_b not in bones_by_name or bone_b in simulated or bone_b in swinging_roots:
-                raise Gate(f"{where}.bone_b: 未导出或正在模拟的终点骨")
+            if kind != "CAPSULE" or not bone_name:
+                raise Gate(f"{where}: 双端绑定需要胶囊与起点骨")
+            if bone_b not in bones_by_name or dynamic != (bone_b in simulated):
+                raise Gate(f"{where}.bone_b: 终点骨未导出或与吸附模式不符")
+            if dynamic and bone_b == bone_name:
+                raise Gate(f"{where}.bone_b: 双端动态胶囊需要两根不同的物理节点骨")
             slot_b = bones_by_name[bone_b]["palette_slot"]
         group_mask = _strict_uint(raw.get("group_mask", 1), f"{where}.group_mask")
         if group_mask == 0:
@@ -344,8 +351,6 @@ def _validate_colliders(document: dict, bones_by_name: dict[str, dict], simulate
             raw.get("collision_mask", 0xFFFFFFFF), f"{where}.collision_mask"
         )
         inside = _strict_bool(raw.get("inside", False), f"{where}.inside")
-        if dynamic and inside:
-            raise Gate(f"{where}: 动态碰撞体不能使用 inside")
         a = _vec3(raw.get("a", (0.0, 0.0, 0.0)), f"{where}.a")
         b = _vec3(raw.get("b", (0.0, 0.0, 1.0)), f"{where}.b")
         if kind == "PLANE" and math.sqrt(sum(value * value for value in b)) < _GEOMETRY_EPSILON:
@@ -472,10 +477,16 @@ def _validate_chain_links(document: dict, chain_index: dict[str, dict]) -> tuple
     return links, collisions
 
 
-_WIRE_PI = struct.unpack('<f', struct.pack('<f', math.pi))[0]
+def _wire_float(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
-def build(document: dict) -> tuple[bytes, dict]:
+_WIRE_PI = _wire_float(math.pi)
+_WIRE_DT_MIN = _wire_float(1 / 240)
+_WIRE_DT_MAX = _wire_float(1 / 15)
+
+
+def build(document: dict, *, preview: bool = False) -> tuple[bytes, dict]:
     """将 canonical 文档编译为当前扩展 HD2PHY1 bytes。"""
 
     if not isinstance(document, dict):
@@ -493,7 +504,8 @@ def build(document: dict) -> tuple[bytes, dict]:
         raise Gate("palette_slots: 至少为 1")
     fixed_dt = _finite(document.get("fixed_dt", 1.0 / 60.0), "fixed_dt",
                        1.0 / 240.0, 1.0 / 15.0)
-    bones, bones_by_name = _validated_bones(document, palette_slots)
+    bones, bones_by_name = _validated_bones(document, palette_slots,
+        PREVIEW_BONE_CAPACITY if preview else GAME_BONE_CAPACITY)
 
     raw_chains = document.get("chains")
     if not isinstance(raw_chains, list) or not 1 <= len(raw_chains) <= 1024:
@@ -512,6 +524,7 @@ def build(document: dict) -> tuple[bytes, dict]:
         named_chains.append((name, raw))
     named_chains.sort(key=lambda item: item[0].encode("utf-8"))
 
+    chain_follow = []
     chain_records = bytearray()
     joint_records = bytearray()
     chain_index: dict[str, dict] = {}
@@ -522,6 +535,11 @@ def build(document: dict) -> tuple[bytes, dict]:
     capabilities = 0
     for current_chain_index, (name, raw_chain) in enumerate(named_chains):
         where = f"chains[{name!r}]"
+        follow = raw_chain.get("dynamic_follow", 0.0)
+        if isinstance(follow, bool) or not isinstance(follow, (float, int)):
+            raise Gate(f"{where}.dynamic_follow: expected a number in 0..1")
+        follow = _finite(follow, f"{where}.dynamic_follow", 0.0, 1.0)
+        chain_follow.append(CHAIN_DYNAMIC_FOLLOW.pack(follow or 0.0))
         raw_joints = raw_chain.get("joints")
         if not isinstance(raw_joints, list) or not 2 <= len(raw_joints) <= 64:
             raise Gate(f"{where}.joints: 数量必须为 2..64（含固定 driver）")
@@ -543,19 +561,31 @@ def build(document: dict) -> tuple[bytes, dict]:
         retired = [key for key in ("segment_contacts", "self_contacts")
                    if _strict_bool(raw_chain.get(key, False), f"{where}.{key}")]
         if retired:
-            warnings.warn(f"{where}: 已移除链段/同链自碰撞；旧字段不再导出，使用节点碰撞",
+            warnings.warn(f"{where}: segment_contacts / self_contacts 旧字段不再导出。需要连续链段碰撞时，请在骨链设置中选择起始段和段数",
                           UserWarning, stacklevel=2)
         root_swing = _strict_bool(raw_chain.get("root_swing", False), f"{where}.root_swing")
         local_bend = _strict_bool(raw_chain.get("local_bend", False), f"{where}.local_bend")
         chain_flags = ((CHAIN_FLAG_ROOT_SWING if root_swing else 0)
                        | (CHAIN_FLAG_LOCAL_BEND if local_bend else 0))
+        if _strict_bool(raw_chain.get("tail_recovery", False), f"{where}.tail_recovery"):
+            chain_flags |= CHAIN_FLAG_TAIL_RECOVERY
+            capabilities |= CAP_TAIL_RECOVERY
         if local_bend:
             capabilities |= CAP_LOCAL_BEND
         if root_swing:
             capabilities |= CAP_ROOT_SWING
+        segments = raw_chain.get("patch_segments", ())
+        if (not isinstance(segments, (list, tuple)) or len(segments) >= len(raw_joints)
+                or any(type(v) is not int or not 1 <= v < len(raw_joints)
+                       or v != segments[0] + i for i, v in enumerate(segments))):
+            raise Gate(f"{where}.patch_segments 应为从 1 开始编号的有效连续骨段")
+        segment_range = 0
+        if segments:
+            capabilities |= CAP_PATCH_SEGMENTS
+            segment_range = segments[0] | (len(segments) << 8)
         chain_records += CHAIN.pack(_name64(name, where), start, len(raw_joints), stiffness,
                                     damping, *gravity, *wind, group_mask, collision_mask,
-                                    chain_flags, 0)
+                                    chain_flags, segment_range)
         previous: dict | None = None
         for local_index, raw_joint in enumerate(raw_joints):
             joint_where = f"{where}.joints[{local_index}]"
@@ -708,6 +738,9 @@ def build(document: dict) -> tuple[bytes, dict]:
     if capabilities & CAP_COLLISION_FILTERS:
         payload += b"".join(JOINT_COLLISION_FILTER.pack(j["group_mask"], j["collision_mask"])
                             for j in all_joints)
+    if any(value != bytes(CHAIN_DYNAMIC_FOLLOW.size) for value in chain_follow):
+        capabilities |= CAP_DYNAMIC_FOLLOW
+        payload += b"".join(chain_follow)
     fingerprint = skeleton_fingerprint(palette_slots, bones)
     file_size = HEADER.size + len(payload)
     crc = zlib.crc32(payload) & 0xFFFFFFFF
@@ -743,7 +776,7 @@ def _decode_name(blob: bytes, where: str, *, allow_empty: bool = False) -> str:
     return value
 
 
-def _unpack(blob: bytes | bytearray | memoryview) -> tuple:
+def _unpack(blob: bytes | bytearray | memoryview, *, preview: bool = False) -> tuple:
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         raise Gate("HD2PHY1 输入必须是 bytes")
     data = bytes(blob)
@@ -763,7 +796,8 @@ def _unpack(blob: bytes | bytearray | memoryview) -> tuple:
         raise Gate("HD2PHY1 包含未知 capability 位")
     if reserved:
         raise Gate("HD2PHY1 reserved 字段必须为零")
-    if not 1 <= palette_slots <= 4096 or not 1 <= bone_count <= 256:
+    capacity = PREVIEW_BONE_CAPACITY if preview else GAME_BONE_CAPACITY
+    if not 1 <= palette_slots <= 4096 or not 1 <= bone_count <= min(palette_slots, capacity):
         raise Gate("HD2PHY1 骨架数量越界")
     if not 1 <= chain_count <= 1024 or not 2 <= joint_count <= 8192:
         raise Gate("HD2PHY1 骨链或节点数量越界")
@@ -771,13 +805,15 @@ def _unpack(blob: bytes | bytearray | memoryview) -> tuple:
         raise Gate("HD2PHY1 碰撞体数量越界")
     if chain_link_count > 1024 or link_collision_count > 8192:
         raise Gate("HD2PHY1 Chain Link/Link Collision 数量越界")
-    if not math.isfinite(fixed_dt) or not 1.0 / 240.0 <= fixed_dt <= 1.0 / 15.0:
+    if not math.isfinite(fixed_dt) or not _WIRE_DT_MIN <= fixed_dt <= _WIRE_DT_MAX:
         raise Gate("HD2PHY1 fixed_dt 越界")
     expected = (HEADER.size + chain_count * CHAIN.size + joint_count * JOINT.size
                 + collider_count * COLLIDER.size + chain_link_count * CHAIN_LINK.size
                 + link_collision_count * LINK_COLLISION.size)
     if capabilities & CAP_COLLISION_FILTERS:
         expected += joint_count * JOINT_COLLISION_FILTER.size
+    if capabilities & CAP_DYNAMIC_FOLLOW:
+        expected += chain_count * CHAIN_DYNAMIC_FOLLOW.size
     if expected != len(data):
         raise Gate("HD2PHY1 表长度与文件大小不匹配")
     payload = data[HEADER.size:]
@@ -786,14 +822,14 @@ def _unpack(blob: bytes | bytearray | memoryview) -> tuple:
     return data, header
 
 
-def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
+def parse(blob: bytes | bytearray | memoryview, *, preview: bool = False) -> dict[str, Any]:
     """严格解析扩展 v1，返回 wire inspection view。
 
     Chain Link 作者名称不进入 wire，因此这里不会伪造 ``name``；解析结果用于检查，
     不保证能不经 canonical authoring 层补全后直接回送 :func:`build`。
     """
 
-    data, header = _unpack(blob)
+    data, header = _unpack(blob, preview=preview)
     (_, _, _, file_size, crc, unit_id, fingerprint, palette_slots, bone_count,
      chain_count, joint_count, collider_count, chain_link_count, link_collision_count,
      fixed_dt, capabilities, _reserved) = header
@@ -809,7 +845,11 @@ def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
         gravity = tuple(values[5:8])
         wind = tuple(values[8:11])
         group_mask, collision_mask, flags, reserved = values[11:15]
-        if (reserved or flags & ~(CHAIN_FLAG_SEGMENT_CONTACTS | CHAIN_FLAG_SELF_CONTACTS | CHAIN_FLAG_ROOT_SWING | CHAIN_FLAG_LOCAL_BEND)
+        first_segment, segment_count = reserved & 0xff, reserved >> 8
+        if reserved and (not capabilities & CAP_PATCH_SEGMENTS or not first_segment or not segment_count
+                         or first_segment + segment_count > count):
+            raise Gate("骨段碰撞范围越界或缺少 capability")
+        if (flags & ~(CHAIN_FLAG_SEGMENT_CONTACTS | CHAIN_FLAG_SELF_CONTACTS | CHAIN_FLAG_ROOT_SWING | CHAIN_FLAG_LOCAL_BEND | CHAIN_FLAG_TAIL_RECOVERY)
                 or not group_mask or (not collision_mask and not capabilities & CAP_COLLISION_FILTERS)
                 or flags & CHAIN_FLAG_SELF_CONTACTS and not flags & CHAIN_FLAG_SEGMENT_CONTACTS
                 or not all(math.isfinite(value) for value in
@@ -828,6 +868,10 @@ def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
                 "self_contacts": bool(flags & CHAIN_FLAG_SELF_CONTACTS),
                 "root_swing": bool(flags & CHAIN_FLAG_ROOT_SWING),
                 "local_bend": bool(flags & CHAIN_FLAG_LOCAL_BEND)}
+        if flags & CHAIN_FLAG_TAIL_RECOVERY:
+            item["tail_recovery"] = True
+        if reserved:
+            item["patch_segments"] = list(range(first_segment, first_segment + segment_count))
         chain_by_name[name] = item
         chains.append(item)
         for local_index in range(count):
@@ -905,10 +949,11 @@ def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
     if required_frame and not capabilities & CAP_LIMIT_REFERENCE_FRAME:
         raise Gate("HD2PHY1 缺少 reference frame capability")
 
+    follow_size = chain_count * CHAIN_DYNAMIC_FOLLOW.size if capabilities & CAP_DYNAMIC_FOLLOW else 0
     extension_size = joint_count * JOINT_COLLISION_FILTER.size if capabilities & CAP_COLLISION_FILTERS else 0
     for index, joint in enumerate(joints):
         node_group, node_mask = (JOINT_COLLISION_FILTER.unpack_from(
-            data, len(data) - extension_size + index * JOINT_COLLISION_FILTER.size)
+            data, len(data) - follow_size - extension_size + index * JOINT_COLLISION_FILTER.size)
             if extension_size else (0, 0))
         if (node_group == 0 and node_mask != 0) or (joint['local_index'] == 0 and node_group != 0):
             raise Gate(f"joints[{index}]: 碰撞继承标记或固定根覆盖非法")
@@ -916,6 +961,8 @@ def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
 
     colliders: list[dict] = []
     collider_names: set[str] = set()
+    simulated_bindings = {j["bone"]: j["palette_slot"] for j in joints if j["bone"] in simulated_names}
+    simulated_slots = set(simulated_bindings.values())
     collider_kind_names = {0: "SPHERE", 1: "CAPSULE", 2: "PLANE"}
     for index in range(collider_count):
         values = COLLIDER.unpack_from(data, offset)
@@ -928,8 +975,6 @@ def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
         dual = bool(flags & COLLIDER_FLAG_DUAL_ENDPOINT)
         if name in collider_names or kind not in collider_kind_names or (reserved and not dual):
             raise Gate(f"colliders[{index}]: 名称、类型或 reserved 错误")
-        if any(c['root_swing'] and joints[c['start']]['bone'] == bone for c in chains):
-            raise Gate(f"colliders[{index}]: 根骨摆动不支持附着碰撞体")
         collider_names.add(name)
         if (group_mask == 0 or (collision_mask == 0 and not capabilities & CAP_COLLISION_FILTERS)
                 or flags & ~(COLLIDER_FLAG_INSIDE | COLLIDER_FLAG_DYNAMIC_ATTACHMENT | COLLIDER_FLAG_DUAL_ENDPOINT)
@@ -938,29 +983,27 @@ def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
         dynamic = bool(flags & COLLIDER_FLAG_DYNAMIC_ATTACHMENT)
         inside = bool(flags & COLLIDER_FLAG_INSIDE)
         if dual:
-            if kind != 1 or dynamic or not bone or not 1 <= reserved <= palette_slots:
+            if kind != 1 or not bone or not 1 <= reserved <= palette_slots:
                 raise Gate(f"colliders[{index}]: 双端胶囊类型或终点槽位非法")
-            forbidden = {j['palette_slot'] for j in joints if j['local_index'] > 0}
-            forbidden.update(joints[c['start']]['palette_slot'] for c in chains if c['root_swing'])
-            if reserved - 1 in forbidden:
-                raise Gate(f"colliders[{index}]: 终点不能跟随模拟骨")
+            if dynamic != (reserved - 1 in simulated_slots) or (dynamic and reserved - 1 == palette_slot):
+                raise Gate(f"colliders[{index}]: 终点槽位与吸附模式不符或动态端点重合")
         if bone:
             if name_hash != bone_name_hash(bone) or not 0 <= palette_slot < palette_slots:
                 raise Gate(f"colliders[{index}]: 附着骨骼 hash/slot 错误")
-            if dynamic != (bone in simulated_names):
-                raise Gate(f"colliders[{index}]: dynamic 与附着骨类别不一致")
+            if (dynamic != (bone in simulated_names)
+                    or dynamic != (palette_slot in simulated_slots)
+                    or (dynamic and simulated_bindings[bone] != palette_slot)):
+                raise Gate(f"colliders[{index}]: dynamic 与附着骨类别或槽位不一致")
         elif name_hash != 0 or palette_slot != -1:
             raise Gate(f"colliders[{index}]: Unit 根碰撞体必须使用空骨骼字段")
         elif dynamic:
             raise Gate(f"colliders[{index}]: Unit 根碰撞体不能为动态")
-        if dynamic and (kind == 2 or inside):
-            raise Gate(f"colliders[{index}]: 动态碰撞体类型/inside 非法")
         if kind == 2 and math.sqrt(bx * bx + by * by + bz * bz) < _GEOMETRY_EPSILON:
             raise Gate(f"colliders[{index}]: 平面法线不能为零")
         if not all(math.isfinite(value) for value in (ax, ay, az, bx, by, bz, radius)):
             raise Gate(f"colliders[{index}]: 存在非有限字段")
         colliders.append({
-            "name": name, "bone": bone, "kind": collider_kind_names[kind],
+            "name": name, "bone": bone, "palette_slot": palette_slot, "kind": collider_kind_names[kind],
             "group_mask": group_mask, "collision_mask": collision_mask,
             "inside": inside, "dynamic": dynamic,
             "a": (ax, ay, az), "b": (bx, by, bz), "radius": radius,
@@ -1042,8 +1085,18 @@ def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
     if any(len(link["collisions"]) != link["link_collision_count"] for link in chain_links):
         raise Gate("HD2PHY1 Link Collision child range 不完整")
 
+    expected_capabilities = CAP_PATCH_SEGMENTS if any(c.get("patch_segments") for c in chains) else 0
     offset += extension_size
-    expected_capabilities = 0
+    if follow_size:
+        for chain in chains:
+            weight, = CHAIN_DYNAMIC_FOLLOW.unpack_from(data, offset)
+            offset += CHAIN_DYNAMIC_FOLLOW.size
+            if not math.isfinite(weight) or not 0 <= weight <= 1:
+                raise Gate("Invalid per-chain dynamic follow weight")
+            if weight:
+                chain["dynamic_follow"] = weight
+        if any(chain.get("dynamic_follow") for chain in chains):
+            expected_capabilities |= CAP_DYNAMIC_FOLLOW
     if (any(j['override_collision_filter'] for j in joints)
             or any(c['collision_mask'] == 0 for c in chains + colliders)):
         expected_capabilities |= CAP_COLLISION_FILTERS
@@ -1063,6 +1116,8 @@ def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
         expected_capabilities |= CAP_SEGMENT_CONTACTS
     if any(chain["root_swing"] for chain in chains):
         expected_capabilities |= CAP_ROOT_SWING
+    if any(chain.get("tail_recovery") for chain in chains):
+        expected_capabilities |= CAP_TAIL_RECOVERY
     if any(chain["local_bend"] for chain in chains):
         expected_capabilities |= CAP_LOCAL_BEND
     if any(link["flags"] & LINK_FLAG_STRIP for link in chain_links):
@@ -1081,14 +1136,15 @@ def parse(blob: bytes | bytearray | memoryview) -> dict[str, Any]:
     }
 
 
-def validate(document: dict) -> dict:
+def validate(document: dict, *, preview: bool = False) -> dict:
     """只执行扩展 HD2PHY1 serializer gate，返回摘要。"""
 
-    return build(document)[1]
+    return build(document, preview=preview)[1]
 
 
 __all__ = (
-    "CAP_COLLISION_FILTERS",
+    "CAP_COLLISION_FILTERS", "CAP_PATCH_SEGMENTS",
+    "CAP_TAIL_RECOVERY", "CHAIN_FLAG_TAIL_RECOVERY", "CAP_DYNAMIC_FOLLOW",
     "JOINT_COLLISION_FILTER",
     "CAP_CHAIN_GROUP_LINKS",
     "CAP_DYNAMIC_COLLIDERS",

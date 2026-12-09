@@ -183,6 +183,7 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
 
     collection_set = set(collections)
     managed_objects = set()
+    retired = set()
     for collection in collections:
         if collection.library is not None:
             raise ownership.HD2PBError(
@@ -229,6 +230,8 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
                     raise ownership.HD2PBError(
                         f"controller“{obj.name}”的版本或 UUID 标签损坏；为保护数据已拒绝重建"
                     )
+            elif preview.is_retired_preview(obj, owner, project_uuid):
+                retired.add(obj)
             elif not preview.is_exact_preview_object(obj, owner, project_uuid):
                 raise ownership.HD2PBError(
                     f"预览对象“{obj.name}”的 owner、类型或 UUID 标签损坏；"
@@ -277,7 +280,9 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
                 raise ownership.HD2PBError(
                     f"项目根集合外的 controller“{obj.name}”版本或 UUID 损坏；已拒绝重建"
                 )
-            if is_generated_preview and not preview.is_exact_preview_object(
+            if is_generated_preview and preview.is_retired_preview(obj, owner, project_uuid):
+                retired.add(obj)
+            elif is_generated_preview and not preview.is_exact_preview_object(
                 obj,
                 owner,
                 project_uuid,
@@ -296,14 +301,13 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
                 f"对象“{obj.name}”同时声明为 controller 和 preview；为保护数据已拒绝重建"
             )
         data = obj.data
-        is_limit_axis = (
-            getattr(obj, "hd2pb_preview_kind", properties.PREVIEW_NONE)
-            == properties.PREVIEW_NODE_LIMIT_AXIS
-        )
-        is_collider_endpoint = (
-            getattr(obj, "hd2pb_preview_kind", properties.PREVIEW_NONE)
-            == properties.PREVIEW_COLLIDER_ENDPOINT
-        )
+        # Removed enum entries have no RNA identifier. Their tagged Curve retains it.
+        if obj in retired:
+            kind = entity_type = preview.RETIRED_PREVIEW_KIND
+        else:
+            kind, entity_type = obj.hd2pb_preview_kind, obj.hd2pb_entity_type
+        is_limit_axis = kind == properties.PREVIEW_NODE_LIMIT_AXIS
+        is_collider_endpoint = kind == properties.PREVIEW_COLLIDER_ENDPOINT
         if (not is_limit_axis and not is_collider_endpoint) and (data is None or obj.type not in {"MESH", "CURVE"}):
             raise ownership.HD2PBError(
                 f"预览对象“{obj.name}”不是当前 Curve 或可清理的旧版 Mesh；为保护数据已拒绝重建"
@@ -320,9 +324,9 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
             data.get(preview.DATA_SCHEMA_KEY) != properties.PREVIEW_SCHEMA_VERSION
             or data.get(preview.DATA_PROJECT_KEY) != project_uuid
             or data.get(preview.DATA_OWNER_KEY) != owner
-            or data.get(preview.DATA_ENTITY_TYPE_KEY) != obj.hd2pb_entity_type
+            or data.get(preview.DATA_ENTITY_TYPE_KEY) != entity_type
             or data.get(preview.DATA_ENTITY_KEY) != obj.hd2pb_entity_uuid
-            or data.get(preview.DATA_KIND_KEY) != obj.hd2pb_preview_kind
+            or data.get(preview.DATA_KIND_KEY) != kind
             or data.get(preview.DATA_CHAIN_KEY, "") != obj.get(preview.DATA_CHAIN_KEY, "")
             or not ownership.is_valid_uuid(data.get(preview.DATA_UUID_KEY, ""))
         ):
@@ -343,10 +347,10 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
                 or material.get(preview.DATA_OWNER_KEY) != owner
                 or material.get(preview.DATA_ENTITY_TYPE_KEY) != properties.ENTITY_PROJECT
                 or material.get(preview.DATA_ENTITY_KEY) != project_uuid
-                or material.get(preview.DATA_KIND_KEY) != obj.hd2pb_preview_kind
+                or material.get(preview.DATA_KIND_KEY) != kind
                 or material.get(preview.DATA_CHAIN_KEY, "") != ""
                 or not preview.material_variant_is_valid(
-                    obj.hd2pb_preview_kind,
+                    kind,
                     str(material.get(preview.DATA_MATERIAL_VARIANT_KEY, "")),
                 )
                 or not ownership.is_valid_uuid(material.get(preview.DATA_UUID_KEY, ""))
@@ -373,17 +377,22 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
                     raise ownership.HD2PBError(
                         f"预览几何“{data.name}”来自外部库，不能安全重建"
                     )
+                kind = data.get(preview.DATA_KIND_KEY)
+                entity_type = data.get(preview.DATA_ENTITY_TYPE_KEY)
+                valid_entity = entity_type in {
+                    properties.ENTITY_CHAIN,
+                    properties.ENTITY_NODE,
+                    properties.ENTITY_COLLIDER,
+                    properties.ENTITY_CHAIN_LINK,
+                    properties.ENTITY_LINK_COLLISION,
+                }
+                retired_curve = (
+                    kind == entity_type == preview.RETIRED_PREVIEW_KIND
+                    and isinstance(data, bpy.types.Curve)
+                )
                 if (
                     data.get(preview.DATA_SCHEMA_KEY) != properties.PREVIEW_SCHEMA_VERSION
-                    or data.get(preview.DATA_KIND_KEY) not in preview._KIND_LABELS
-                    or data.get(preview.DATA_ENTITY_TYPE_KEY)
-                    not in {
-                        properties.ENTITY_CHAIN,
-                        properties.ENTITY_NODE,
-                        properties.ENTITY_COLLIDER,
-                        properties.ENTITY_CHAIN_LINK,
-                        properties.ENTITY_LINK_COLLISION,
-                    }
+                    or (not retired_curve and (kind not in preview._KIND_LABELS or not valid_entity))
                     or not ownership.is_valid_uuid(data.get(preview.DATA_ENTITY_KEY, ""))
                     or not ownership.is_valid_uuid(data.get(preview.DATA_UUID_KEY, ""))
                 ):
@@ -416,7 +425,8 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
                 material.get(preview.DATA_SCHEMA_KEY) != properties.PREVIEW_SCHEMA_VERSION
                 or material.get(preview.DATA_ENTITY_TYPE_KEY) != properties.ENTITY_PROJECT
                 or material.get(preview.DATA_ENTITY_KEY) != project_uuid
-                or material.get(preview.DATA_KIND_KEY) not in preview._KIND_LABELS
+                or (material.get(preview.DATA_KIND_KEY) not in preview._KIND_LABELS
+                    and material.get(preview.DATA_KIND_KEY) != preview.RETIRED_PREVIEW_KIND)
                 or material.get(preview.DATA_CHAIN_KEY, "") != ""
                 or not preview.material_variant_is_valid(
                     material.get(preview.DATA_KIND_KEY),
@@ -1322,7 +1332,7 @@ def _ensure_target_selectable(context, owner, project, target):
         _SELECTION_VISIBILITY.pop(key, None)
 
 
-def select_entity_controller(context, owner, entity_type, entity_uuid):
+def select_entity_controller(context, owner, entity_type, entity_uuid, *, limit_axis=False):
     """选择实体入口：Chain/Collider 优先选择可见 Curve，其他选择 Empty。"""
 
     project = ownership.ensure_authoring_owner(owner)
@@ -1344,6 +1354,10 @@ def select_entity_controller(context, owner, entity_type, entity_uuid):
         properties.ENTITY_CHAIN_LINK: properties.PREVIEW_CHAIN_LINK,
         properties.ENTITY_LINK_COLLISION: properties.PREVIEW_LINK_COLLISION,
     }.get(entity_type)
+    if limit_axis:
+        if entity_type != properties.ENTITY_NODE:
+            raise ownership.HD2PBError("角限旋转轴只属于模拟节点")
+        preferred_kind = properties.PREVIEW_NODE_LIMIT_AXIS
     if preferred_kind is not None:
         previews = [
             obj
@@ -1357,6 +1371,9 @@ def select_entity_controller(context, owner, entity_type, entity_uuid):
                 f"该实体有 {len(previews)} 个可选择 Curve；请先执行“修复实体预览”"
             )
         target = previews[0]
+        if limit_axis:
+            preview.validate_selectable_preview(
+                preview.build_project_index(owner), target, entity_type, preferred_kind)
     if target.name not in context.view_layer.objects:
         raise ownership.HD2PBError(
             f"编辑对象“{target.name}”不在当前 View Layer；请切换场景或重建编辑对象"

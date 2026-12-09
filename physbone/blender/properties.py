@@ -16,7 +16,7 @@ from bpy.props import (
 from bpy.types import PropertyGroup
 
 from .blender_lifecycle import register_classes, unregister_classes
-from . import pose_driver_properties
+from . import builtin_animation, pose_driver_properties
 
 
 PROJECT_SCHEMA_VERSION = 3
@@ -92,6 +92,7 @@ ENTITY_LINK_COLLISION = "LINK_COLLISION"
 
 PREVIEW_NONE = "NONE"
 PREVIEW_CHAIN_CURVE = "CHAIN_CURVE"
+PREVIEW_SEGMENT_CAPSULE = "SEGMENT_CAPSULE"
 PREVIEW_NODE_RADIUS = "NODE_RADIUS"
 PREVIEW_NODE_LIMIT = "NODE_LIMIT"
 PREVIEW_NODE_LIMIT_AXIS = "NODE_LIMIT_AXIS"
@@ -121,6 +122,7 @@ PREVIEW_KIND_ITEMS = (
     (PREVIEW_CHAIN_LINK, "链组连接曲线", "显示两个骨链组首个模拟节点之间的主连接"),
     (PREVIEW_LINK_COLLISION, "链间碰撞胶囊", "显示主连接下同序模拟节点之间的动态胶囊"),
     (PREVIEW_COLLIDER_ENDPOINT, "碰撞体端点名称", "胶囊端点的吸附骨骼名称 Empty；不参与导出"),
+    (PREVIEW_SEGMENT_CAPSULE, "链段胶囊", "由选中骨段两端节点半径构成的碰撞轮廓"),
 )
 
 LIMIT_KIND_ITEMS = (
@@ -161,7 +163,7 @@ COLLIDER_KIND_ITEMS = (
 
 COLLIDER_ATTACHMENT_ITEMS = (
     ("STATIC", "静态吸附", "吸附 Unit 根或非模拟骨骼；运行时不接受模拟反作用"),
-    ("DYNAMIC", "动态吸附", "仅吸附唯一模拟节点；每轮从当前模拟姿态重建球形或胶囊"),
+    ("DYNAMIC", "动态吸附", "随物理节点当前姿态运动；双端胶囊的每一端跟随各自节点"),
 )
 
 
@@ -179,6 +181,10 @@ def _queue_preview_update(item, entity_type, aspect):
 
 def _update_project_style(item, _context):
     _queue_preview_update(item, ENTITY_PROJECT, "STYLE")
+
+
+def _update_project_limit_scope(item, _context):
+    _queue_preview_update(item, ENTITY_PROJECT, "LIMIT_VISIBILITY")
 
 
 def _update_project_plane_geometry(item, _context):
@@ -242,25 +248,92 @@ def _update_chain_name(item, _context):
     _queue_preview_update(item, ENTITY_CHAIN, "LABEL")
 
 
-def _update_chain_root_swing(item, _context):
-    """UI 修改不允许把衣物目标锚变成模拟骨；批量恢复留给 canonical 校验。"""
-    from . import ownership, preview
+def has_dynamic_capsule(project):
+    return any(c.kind == "CAPSULE" and c.attachment_mode == "DYNAMIC" for c in project.colliders)
 
-    # Import/restore transactions must retain the requested value so their
-    # canonical gate reports invalid data instead of silently dropping a flag.
-    if getattr(preview, '_SUSPEND_DEPTH', 0):
-        return
-    item.root_swing_warning = ''
-    armature = item.id_data
-    project = getattr(armature, 'hd2pb_project', None)
-    if item.root_swing and item.nodes and project is not None:
-        root_name = item.nodes[0].bone_name
-        if root_name in ownership.pose_driver_target_bones(project, armature.bones):
-            message = (f'骨骼“{root_name}”是衣物姿态目标，只能作为固定链根；'
-                       '不能启用根骨摆动（禁用的姿态规则仍占用目标）')
-            item.root_swing = False
-            item.root_swing_warning = message
-            print('HD2 物理骨：' + message)
+
+def patch_segments(chain):
+    if not chain.patch_segments_enabled:
+        return range(0)
+    start = chain.patch_segment_start
+    return range(start, min(len(chain.nodes), start + chain.patch_segment_count))
+
+
+def _update_patch_segments(chain, _context):
+    _queue_preview_update(chain, ENTITY_CHAIN, "GEOMETRY")
+
+
+def capture_collider_origin(collider):
+    collider.origin_a = collider.a
+    collider.origin_b = collider.b
+    collider.origin_set = True
+
+
+def _offset_axes(collider, field):
+    # Both authoring endpoints use bone A's rest-local coordinates. Dual
+    # endpoint B follows bone B through its current pose and inverse bind.
+    arm = collider.id_data
+    owner = arm.hd2pb_project.authoring_object
+    if owner is None:
+        from . import ownership
+        owners = ownership.armature_objects(arm)
+        owner = owners[0] if len(owners) == 1 else None
+    if owner is None:
+        raise ValueError("碰撞体需要关联唯一的制作骨架")
+    axes = owner.matrix_world.to_3x3()
+    name = collider.bone_name
+    if name:
+        end = collider.bone_name_b if field == "b" and collider.kind == "CAPSULE" else ""
+        pose = owner.pose.bones.get(end or name)
+        if pose is not None:
+            axes = axes @ pose.matrix.to_3x3()
+            if end:
+                axes = axes @ arm.bones[end].matrix_local.to_3x3().inverted() @ arm.bones[name].matrix_local.to_3x3()
+    return axes
+
+
+def _world_offset(item, field):
+    from mathutils import Vector
+    if not item.origin_set:
+        return Vector((0., 0., 0.))
+    delta = Vector(getattr(item, field)) - Vector(getattr(item, "origin_" + field))
+    return _offset_axes(item, field) @ delta
+
+
+def _set_world_offset(item, field, value):
+    from mathutils import Vector
+    if not item.origin_set:
+        capture_collider_origin(item)
+    delta = _offset_axes(item, field).inverted() @ Vector(value)
+    setattr(item, field, Vector(getattr(item, "origin_" + field)) + delta)
+
+
+def _endpoint_accessors(field):
+    def get(item):
+        return _world_offset(item, field)
+    def set_value(item, value):
+        _set_world_offset(item, field, value)
+    return get, set_value
+
+
+_get_a, _set_a = _endpoint_accessors("a")
+_get_b, _set_b = _endpoint_accessors("b")
+
+
+def _shape_offset(item):
+    a = _world_offset(item, "a")
+    return (a + _world_offset(item, "b")) * .5 if item.kind == "CAPSULE" else a
+
+
+def _set_shape_offset(item, value):
+    from mathutils import Vector
+    delta = Vector(value) - _shape_offset(item)
+    _set_world_offset(item, "a", _world_offset(item, "a") + delta)
+    if item.kind == "CAPSULE":
+        _set_world_offset(item, "b", _world_offset(item, "b") + delta)
+
+
+def _update_chain_root_swing(item, _context):
     _queue_preview_update(item, ENTITY_CHAIN, "LIMIT")
 
 
@@ -279,7 +352,7 @@ def _update_node_limit_kind(item, _context):
     if preview._SUSPEND_DEPTH == 0:
         if item.limit_kind == 'NONE':
             item.reference_mode = 'ANIMATED_SEGMENT'
-        elif not item.limit_frame_valid and item.reference_mode == 'ANIMATED_SEGMENT':
+        elif not item.limit_follows_animation and not item.limit_frame_valid and item.reference_mode == 'ANIMATED_SEGMENT':
             from .operators import _auto_align_new_limit
             _auto_align_new_limit(item)
     _update_node_limit(item, _context)
@@ -468,6 +541,11 @@ class HD2PB_Node(PropertyGroup):
         ),
         update=_update_node_reference,
     )
+    limit_follows_animation: BoolProperty(
+        name="角限中心跟随当前动画骨段", default=False,
+        description="每个姿态以当前动画中两节点之间的方向作为角限中心",
+        update=_update_node_reference,
+    )
     reference_direction: FloatVectorProperty(
         name="显式参考方向（父骨局部）",
         options={"HIDDEN"},
@@ -575,16 +653,26 @@ class HD2PB_Chain(PropertyGroup):
         description=("我允许碰哪些组：未单独设置的节点继承此值，且双方都允许对方所属组才碰撞。"
                      "0=关闭继承节点的碰撞；单独设置的节点不受此值控制。不同数字不代表一定互斥"),
     )
+    dynamic_follow: FloatProperty(
+        name="横杆位移向下传递", description="跨链动态胶囊碰到身体时，将端点碰撞修正按比例传给本链后续节点。0 为关闭，0.35 表示传递 35%",
+        default=0.0, min=0.0, max=1.0, subtype="FACTOR", update=_update_patch_segments,
+    )
+    tail_recovery: BoolProperty(
+        name="动态接触时保留末端回摆",
+        description="让这条骨链在与动态胶囊发生接触时保留末端的回摆",
+        default=False,
+    )
+    patch_segments_enabled: BoolProperty(name="链段碰撞", default=False, update=_update_patch_segments,
+        description="让身体胶囊可以碰到所选节点之间的骨段；默认保留节点碰撞")
+    patch_segment_start: IntProperty(name="起始段", default=1, min=1, max=63, update=_update_patch_segments,
+        description="从固定链根向末端编号；1 连接根节点与第二个节点")
+    patch_segment_count: IntProperty(name="连续段数", default=1, min=1, max=63, update=_update_patch_segments,
+        description="从起始段连续启用的数量，到链尾截止")
     root_swing: BoolProperty(
         name="根位置固定、根骨可摆动",
         default=False,
-        description="首节点放在发根/衣摆根等自定义骨：位置跟随动画，旋转由下一节点带动；末端继承上一骨段摆动。不能选游戏原生头/身体骨或衣物姿态目标",
+        description="首节点使用发根或衣摆根等自定义骨，位置跟随动画，旋转由下一节点带动，末端继承上一骨段摆动",
         update=_update_chain_root_swing,
-    )
-    root_swing_warning: StringProperty(
-        name='根骨摆动检查提示',
-        description='记录姿态目标与根骨摆动冲突的最近一次检查结果',
-        options={'HIDDEN', 'SKIP_SAVE'},
     )
     local_bend: BoolProperty(
         name="逐节局部弯曲",
@@ -624,16 +712,14 @@ class HD2PB_Collider(PropertyGroup):
         items=COLLIDER_ATTACHMENT_ITEMS,
         default="STATIC",
         description=(
-            "静态碰撞体只能吸附 Unit 根或非模拟骨；动态碰撞体只能吸附唯一模拟节点，"
-            "且不支持无限平面"
+            "静态碰撞体可吸附 Unit 根或固定骨。动态碰撞体的每个吸附骨都必须是本项目的物理节点"
         ),
         update=_update_collider_geometry,
     )
     bone_name: StringProperty(
         name="吸附骨骼",
         description=(
-            "静态模式跟随非模拟骨骼，留空表示 Unit 根；动态模式必须绑定唯一模拟节点。"
-            "动态模式不支持无限平面"
+            "静态模式可留空表示 Unit 根，动态模式跟随物理节点的求解姿态"
         ),
     )
     bone_name_b: StringProperty(
@@ -641,7 +727,7 @@ class HD2PB_Collider(PropertyGroup):
         default="",
         options={"HIDDEN"},
         description=(
-            "胶囊终点跟随的第二根固定骨；预览、导出和游戏分别按两端骨骼变换。"
+            "胶囊终点跟随的第二根骨；预览、导出和游戏分别按两端骨骼变换。"
             "留空保持单骨胶囊。制作数据的 A/B 仍以起点骨 Rest 局部空间编辑"
         ),
     )
@@ -668,6 +754,18 @@ class HD2PB_Collider(PropertyGroup):
         ),
         update=_update_collider_points,
     )
+    origin_set: BoolProperty(name="已记录创建原点", description="碰撞体的端点已记录创建位置", options={"HIDDEN"})
+    origin_a: FloatVectorProperty(name="起点原点", description="创建时的起点局部位置", size=3, options={"HIDDEN"})
+    origin_b: FloatVectorProperty(name="终点原点", description="创建时的终点局部位置", size=3, options={"HIDDEN"})
+    world_offset: FloatVectorProperty(name="整体位置 · 世界 XYZ", size=3, unit="LENGTH", subtype="TRANSLATION",
+        description="相对创建位置平移整个碰撞体；胶囊两端沿相同世界方向移动", precision=4,
+        get=_shape_offset, set=_set_shape_offset)
+    world_offset_a: FloatVectorProperty(name="起点偏移 · 世界 XYZ", size=3, unit="LENGTH", subtype="TRANSLATION",
+        description="从起点创建位置沿世界坐标轴移动", precision=4,
+        get=_get_a, set=_set_a)
+    world_offset_b: FloatVectorProperty(name="终点偏移 · 世界 XYZ", size=3, unit="LENGTH", subtype="TRANSLATION",
+        description="从终点创建位置沿世界坐标轴移动", precision=4,
+        get=_get_b, set=_set_b)
     a: FloatVectorProperty(
         name="局部点 A（Offset / Start）",
         size=3,
@@ -851,6 +949,18 @@ class HD2PB_Project(PropertyGroup):
         name='显示预览骨架', default=False,
         description='仅控制临时动作预览副本的骨架可见性；关闭时仍正常蒙皮与求解，不影响原骨架或导出',
     )
+    motion_preview_pause_pose_only: BoolProperty(
+        name='仅暂停姿态', default=False,
+        description='暂停时固定当前动画姿态，物理继续模拟；关闭时同时暂停姿态与物理',
+    )
+    motion_preview_gait: BoolProperty(
+        name='步态修正', default=True,
+        description='按 IAS 适配独立骨架腿部站姿，修正交叉腿、膝盖与脚尖方向；仅影响动画预览',
+    )
+    motion_preview_clip: EnumProperty(
+        name='潜兵动画', items=builtin_animation.CLIPS, default='MARCH',
+        description='在临时预览副本上按当前独立骨架的骨名、骨长和 Rest 骨轴适配原版潜兵动作',
+    )
 
     schema_version: IntProperty(
         name="项目数据版本",
@@ -945,6 +1055,15 @@ class HD2PB_Project(PropertyGroup):
         description="独立显示位于起始驱动骨处的首段角限及旋转轴，不受普通角度限制开关控制；仍受预览总开关和隔离控制，不改变物理约束",
         update=_update_project_style,
     )
+    preview_limit_scope: EnumProperty(
+        name="角限显示范围",
+        items=(("ALL", "全部", "显示所有已启用的角限和旋转轴"),
+               ("CHAIN", "当前骨链", "只显示当前选中骨链或节点所属链的角限和旋转轴"),
+               ("NODE", "当前节点", "只显示当前节点的角限；选中骨链时显示首个已启用的角限")),
+        default="CHAIN",
+        description="通过选择骨链、节点或按骨名查找角限轴，减少密集骨链的圆锥和箭头重叠",
+        update=_update_project_limit_scope,
+    )
     preview_show_colliders: BoolProperty(
         name="显示碰撞体",
         default=True,
@@ -1013,6 +1132,11 @@ class HD2PB_Project(PropertyGroup):
         ),
         update=_update_project_style,
     )
+    preview_show_segment_capsules: BoolProperty(name="显示链段胶囊", description="控制所有已启用骨段的碰撞几何可见性", default=True, update=_update_project_style)
+    preview_segment_chain_color: FloatVectorProperty(name="已启用链段碰撞的骨链颜色", description="启用骨段碰撞的骨链中心线颜色",
+        size=4, default=(1., .17, .025, .95), min=0., max=1., subtype="COLOR", update=_update_project_style)
+    preview_segment_capsule_color: FloatVectorProperty(name="链段碰撞胶囊颜色", description="用两端节点半径生成的段碰撞形状颜色",
+        size=4, default=(.95, .4, .02, .32), min=0., max=1., subtype="COLOR", update=_update_project_style)
     preview_chain_color: FloatVectorProperty(
         name="骨链曲线颜色",
         size=4,
@@ -1044,13 +1168,23 @@ class HD2PB_Project(PropertyGroup):
         update=_update_project_style,
     )
     preview_collider_color: FloatVectorProperty(
-        name="碰撞体颜色",
+        name="静态碰撞体颜色",
         size=4,
         default=(1.0, 0.12, 0.24, 0.58),
         min=0.0,
         max=1.0,
         subtype="COLOR",
         description="Sphere、Capsule、Plane 碰撞体的视口材质颜色；只影响制作显示",
+        update=_update_project_style,
+    )
+    preview_dynamic_collider_color: FloatVectorProperty(
+        name="动态碰撞体颜色",
+        description="附着在物理节点上的碰撞体视口颜色",
+        size=4,
+        default=(0.08, 0.65, 1.0, 0.58),
+        min=0.0,
+        max=1.0,
+        subtype="COLOR",
         update=_update_project_style,
     )
     preview_chain_link_color: FloatVectorProperty(
@@ -1186,6 +1320,12 @@ class HD2PB_Project(PropertyGroup):
         default=False,
         options={"HIDDEN", "SKIP_SAVE"},
         description="展开或折叠 Clipboard、JSON Preset、角限渐变和轴对齐工具",
+    )
+    show_limit_edit_controls: BoolProperty(
+        name="展开角限编辑",
+        default=False,
+        options={"HIDDEN", "SKIP_SAVE"},
+        description="展开或折叠角限显示范围和按骨名查找旋转轴的工具",
     )
     authoring_object: PointerProperty(
         name="编辑所属骨架对象",

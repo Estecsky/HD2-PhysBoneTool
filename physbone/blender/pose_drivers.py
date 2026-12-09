@@ -10,11 +10,11 @@ import math
 import uuid
 
 import bpy
-from bpy.props import EnumProperty
+from bpy.props import EnumProperty, StringProperty
 from bpy.types import Operator, UIList
-from mathutils import Euler, Matrix, Quaternion
+from mathutils import Matrix, Quaternion
 
-from ..core.pose_driver import PoseDriverError, evaluate_vector_curve, evaluate_axis_responses
+from ..core.pose_driver import PoseDriverError, evaluate_vector_curve, evaluate_axis_responses, hermite_tangents
 from . import ownership
 
 MARKER = 'HD2PB_PoseDriverMarker'
@@ -105,10 +105,6 @@ def creation_target(context, owner):
     if len(selected) != 1 or active != selected[0] or active.name not in owner.data.bones:
         raise PoseDriverError('请只选中一根活动衣物骨；该骨将成为姿态驱动目标')
     project = owner.data.hd2pb_project
-    for chain in project.chains:
-        if any(node.bone_name == active.name and (index > 0 or chain.root_swing)
-               for index, node in enumerate(chain.nodes)):
-            raise PoseDriverError(f'骨骼“{active.name}”已是物理骨链“{chain.display_name}”的模拟骨（含开启摆动的链根），不可创建姿态驱动')
     if active.name in ownership.pose_driver_target_bones(project, owner.data.bones):
         raise PoseDriverError(f'骨骼“{active.name}”已有衣物姿态驱动，不能重复创建（停用条目也占用）')
     return active
@@ -191,48 +187,121 @@ def _ancestors(owner, name):
     return result
 
 
-def validate(owner):
+def target_weights(owner, rule):
+    """Local weights from the target through the last downstream chain node."""
+    target = rule.target_bone
+    if not rule.chain_falloff:
+        return [(target, 1.)]
+    paths = []
+    for chain in owner.data.hd2pb_project.chains:
+        names = [n.bone_name for n in chain.nodes]
+        if target in names[:-1]:
+            paths.append(names[names.index(target):])
+    if len(paths) != 1:
+        raise PoseDriverError(f'{rule.name}：沿链衰减需要目标骨位于一条明确的下游骨链')
+    path = paths[0]
+    if rule.falloff_mode == 'NODE':
+        for name in path:
+            if name not in owner.data.bones:
+                raise PoseDriverError(f'{rule.name}：衰减链缺少骨骼 {name}')
+        last = len(path) - 1
+        return [(name, (last - i + i * rule.tip_influence) / last) for i, name in enumerate(path)]
+    distances = [0.]
+    for left, right in zip(path, path[1:]):
+        a, b = owner.data.bones.get(left), owner.data.bones.get(right)
+        if a is None or b is None:
+            raise PoseDriverError(f'{rule.name}：衰减链缺少骨骼 {left} 或 {right}')
+        distance = (a.head_local - b.head_local).length
+        if distance < 1.e-6:
+            raise PoseDriverError(f'{rule.name}：{left} 到 {right} 的静止段长接近零')
+        distances.append(distances[-1] + distance)
+    return [(name, 1. + (rule.tip_influence - 1.) * (distance / distances[-1]))
+            for name, distance in zip(path, distances)]
+
+
+def _inputs(rule):
+    sources = [rule.source_bone]
+    if rule.combination != 'SINGLE':
+        sources.append(rule.secondary_bone)
+    if rule.reference_bone:
+        sources.append(rule.reference_bone)
+    return sources
+
+
+def extended_targets(owner):
+    """Enabled rule targets that need solver inputs, multiple outputs or native interpolation."""
     project = owner.data.hd2pb_project
-    chain_bones = ownership.simulated_bone_names(project)
-    occupied = ownership.pose_driver_target_bones(project, owner.data.bones)
-    conflict = chain_bones & occupied
-    if conflict:
-        raise PoseDriverError(f'骨骼“{sorted(conflict)[0]}”同时属于姿态驱动与模拟骨（含开启摆动的链根），请关闭根骨摆动或删除冲突配置')
     rules = [rule for rule in project.pose_drivers if rule.enabled]
-    targets = set()
+    if not rules:
+        return set()
+    simulated = ownership.simulated_bone_names(project)
+    outputs = {rule.target_bone for rule in rules}
+    extended = outputs & simulated
+    for rule in rules:
+        if rule.chain_falloff:
+            downstream = {name for name, weight in target_weights(owner, rule)
+                          if name != rule.target_bone and weight > 0}
+            if downstream:
+                outputs.update(downstream)
+                extended.add(rule.target_bone)
+        if any(channel.interpolation != 'LINEAR' for channel in rule.axis_curves):
+            extended.add(rule.target_bone)
+    # An animation bone below a solved joint also needs this tick's solved
+    # transform. Walking the source ancestors includes its default reference.
+    written = outputs | simulated
+    for rule in rules:
+        if any(written & _ancestors(owner, name) for name in _inputs(rule)):
+            extended.add(rule.target_bone)
+    return extended
+
+
+def validate(owner, *, extended=None):
+    if extended is None:
+        extended = extended_targets(owner)
+    rules = [rule for rule in owner.data.hd2pb_project.pose_drivers if rule.enabled]
+    writers = {}
     for rule in rules:
         if rule.target_bone not in owner.data.bones:
             raise PoseDriverError(f'{rule.name}：衣物目标骨不存在：{rule.target_bone or "（未指定）"}')
         if rule.marker_id and owner.data.bones[rule.target_bone].get(MARKER) != rule.marker_id:
             raise PoseDriverError(f'{rule.name}：目标绑定与骨骼标记不一致，请删除条目后重新创建')
-        if rule.target_bone in targets:
-            raise PoseDriverError(f'{rule.name}：同一目标骨不能由两个启用的驱动写入')
-        targets.add(rule.target_bone)
+        for name, factor in target_weights(owner, rule):
+            if factor <= 0:
+                continue
+            if name in writers:
+                raise PoseDriverError(f'{rule.name}：同一目标骨 {name} 不能由两个启用的驱动写入')
+            writers[name] = rule.target_bone
         target = owner.data.bones[rule.target_bone]
         for affected in (target, *target.children_recursive):
             if not affected.use_inherit_rotation or affected.inherit_scale != 'FULL':
                 raise PoseDriverError(f'{rule.name}：目标分支 {affected.name} 需要继承旋转及完整缩放')
         for axis in 'XYZ':
             try:
-                evaluate_vector_curve([(p.input_angle, tuple(p.output_xyz))
-                                       for p in axis_curve(rule, axis).samples], 0)
+                channel = axis_curve(rule, axis)
+                points, slopes = curve_data(channel)
+                evaluate_vector_curve(points, 0, channel.interpolation, slopes)
             except PoseDriverError as exc:
                 raise PoseDriverError(f'{rule.name} / 输入 {axis}：{exc}') from exc
-    simulated = {node.bone_name for chain in owner.data.hd2pb_project.chains
-                 for i, node in enumerate(chain.nodes) if i > 0 or chain.root_swing}
+    dependencies = {name: set() for name in writers.values()}
     for rule in rules:
-        sources = [rule.source_bone]
-        if rule.combination != 'SINGLE':
-            sources.append(rule.secondary_bone)
-        if rule.reference_bone:
-            sources.append(rule.reference_bone)
-        for name in sources:
+        for name in _inputs(rule):
             if name not in owner.data.bones:
                 raise PoseDriverError(f'{rule.name}：输入/参考骨不存在：{name or "（未指定）"}')
-            if _ancestors(owner, name) & targets:
-                raise PoseDriverError(f'{rule.name}：输入不能是衣物目标骨或其子级，避免循环驱动')
-            if _ancestors(owner, name) & simulated:
-                raise PoseDriverError(f'{rule.name}：首版输入/参考骨不能属于模拟骨分支')
+            if rule.target_bone in extended and not rule.reference_bone and not owner.data.bones[name].parent:
+                raise PoseDriverError(f'{rule.name}：根源骨 {name} 需要显式指定参考骨')
+            ancestors = _ancestors(owner, name)
+            incoming = {writers[b] for b in ancestors if b in writers}
+            dependencies[rule.target_bone].update(incoming)
+    for name, writer in writers.items():
+        for parent in _ancestors(owner, name) - {name}:
+            other = writers.get(parent)
+            if other and other != writer:
+                dependencies[writer].add(other)
+    from graphlib import TopologicalSorter, CycleError
+    try:
+        tuple(TopologicalSorter(dependencies).static_order())
+    except CycleError as exc:
+        raise PoseDriverError('衣物骨依赖循环：' + ' → '.join(exc.args[1])) from exc
     return rules
 
 
@@ -255,18 +324,78 @@ def configuration(owner):
     return json.dumps([values(rule) for rule in owner.data.hd2pb_project.pose_drivers], sort_keys=True)
 
 
+def curve_data(channel):
+    """One stable key order for author preview, batch capture and export."""
+    samples = sorted(channel.samples, key=lambda p: p.input_angle)
+    points = [[p.input_angle, list(p.output_xyz)] for p in samples]
+    slopes = None
+    if channel.interpolation == 'HERMITE':
+        manual = [tuple(p.tangent_xyz) if p.use_manual_tangent else None for p in samples]
+        slopes = hermite_tangents(points, manual, channel.tangent_limit)
+    return points, slopes
+
+
+def _mapped_response(rule, primary, secondary, skip=None):
+    channels = [axis_curve(rule, axis) for axis in 'XYZ']
+    curves, slopes = zip(*(curve_data(channel) if i != skip else ([], None)
+                          for i, channel in enumerate(channels)))
+    modes = [channel.interpolation for channel in channels]
+    return evaluate_axis_responses(curves, primary, secondary, rule.combination, modes, slopes)
+
+
+def rule_response(owner, rule, matrices):
+    """Evaluate input angles and unweighted authored XYZ response in degrees."""
+    primary, secondary = input_vectors(owner, rule, matrices)
+    return primary, secondary, _mapped_response(rule, primary, secondary)
+
+
+def _weighted_offset(angles, weight):
+    """Mirror the game's mappedRotation; choose the shortest arc before converting to Blender floats."""
+    if weight == 0:
+        return Quaternion()
+    hx, hy, hz = (math.radians(angle) * .5 for angle in angles)
+    sx, cx = math.sin(hx), math.cos(hx)
+    sy, cy = math.sin(hy), math.cos(hy)
+    sz, cz = math.sin(hz), math.cos(hz)
+
+    # Compose Z * Y * X in double precision. Rounding the input radians to
+    # float32 can flip the sign of w at 180 degrees and reverse a partial turn.
+    w = cz * cy * cx + sz * sy * sx
+    x = cz * cy * sx - sz * sy * cx
+    y = cz * sy * cx + sz * cy * sx
+    z = sz * cy * cx - cz * sy * sx
+    if weight >= 1:
+        return Quaternion((w, x, y, z))
+    half_arc = math.acos(min(1., abs(w)))
+    if half_arc < 1.e-8:
+        return Quaternion()
+    scale = math.sin(weight * half_arc) / math.sin(half_arc)
+    if w < 0:
+        scale = -scale
+    return Quaternion((math.cos(weight * half_arc), scale * x, scale * y, scale * z))
+
+
 def evaluate(owner, original):
     """Return new armature-space target matrices and read-only degree telemetry."""
-    rules = validate(owner)
-    target_rules = {rule.target_bone: rule for rule in rules}
+    extended = extended_targets(owner)
+    rules = validate(owner, extended=extended)
+    target_rules = {name: (rule, weight) for rule in rules for name, weight in target_weights(owner, rule) if weight > 0}
     responses, telemetry = {}, {}
-    for rule in rules:
-        primary, secondary = input_vectors(owner, rule, original)
-        curves = [[(p.input_angle, tuple(p.output_xyz)) for p in axis_curve(rule, axis).samples]
-                  for axis in 'XYZ']
-        output = evaluate_axis_responses(curves, primary, secondary, rule.combination)
+
+    def response(rule):
+        if rule.target_bone in responses:
+            return responses[rule.target_bone]
+        inputs = original
+        if rule.target_bone in extended:
+            names = set(_inputs(rule))
+            if not rule.reference_bone:
+                names.update(owner.data.bones[n].parent.name for n in list(names) if owner.data.bones[n].parent)
+            inputs = {name: visit(owner.data.bones[name]) for name in names}
+        primary, secondary, output = rule_response(owner, rule, inputs)
         responses[rule.target_bone] = output
         telemetry[rule.target_bone] = (primary, secondary, output)
+        return output
+
     result = {}
 
     def visit(bone):
@@ -276,16 +405,15 @@ def evaluate(owner, original):
         parent = visit(bone.parent) if bone.parent else None
         if bone.parent:
             local = original[bone.parent.name].inverted() @ local
-        rule = target_rules.get(bone.name)
-        if rule and rule.influence > 0:
+        binding = target_rules.get(bone.name)
+        if binding:
+            rule, weight = binding
+            authored = response(rule)
             rest = bone.matrix_local
             if bone.parent:
                 rest = bone.parent.matrix_local.inverted() @ rest
-            position, rotation, scale = local.decompose()
-            response = responses[bone.name]
-            offset = Euler(tuple(math.radians(v) for v in response), 'XYZ').to_quaternion()
-            goal = rest.to_quaternion() @ offset
-            rotation = rotation.slerp(goal, rule.influence)
+            position, _, scale = local.decompose()
+            rotation = rest.to_quaternion() @ _weighted_offset(authored, rule.influence * weight)
             local = Matrix.LocRotScale(position, rotation, scale)
         result[bone.name] = parent @ local if parent is not None else local
         return result[bone.name]
@@ -309,6 +437,142 @@ def _rule(project):
     return project.pose_drivers[project.pose_driver_index]
 
 
+def _add_rule(owner, project, target):
+    used = {r.name for r in project.pose_drivers}
+    base = f'{target}_衣物姿态驱动'
+    name, number = base, 2
+    while name in used:
+        name = f'{base}_{number}'
+        number += 1
+    rule = project.pose_drivers.add()
+    try:
+        rule.name, rule.target_bone = name, target
+        rule.falloff_mode = 'NODE'
+        initialize_axes(rule)
+        mark_target(owner, rule)
+    except Exception:
+        unmark_target(owner, rule)
+        project.pose_drivers.remove(len(project.pose_drivers) - 1)
+        raise
+    return rule
+
+
+def _target_offset(owner, matrices, name):
+    bone = owner.data.bones[name]
+    current, rest = matrices[name], bone.matrix_local
+    if bone.parent:
+        current = matrices[bone.parent.name].inverted() @ current
+        rest = bone.parent.matrix_local.inverted() @ rest
+    delta = rest.to_quaternion().inverted() @ current.to_quaternion()
+    return tuple(math.degrees(v) for v in delta.to_euler('XYZ'))
+
+
+class HD2PB_OT_capture_pose_row(Operator):
+    bl_idname = 'hd2pb.capture_pose_row'
+    bl_label = '录入整排衣物姿态'
+    bl_description = '为选中骨逐个记录当前局部姿态，同一输入角再次记录会更新原采样。双源相加时两输入均分本轴输出'
+    bl_options = {'REGISTER', 'UNDO'}
+    source_bone: StringProperty(name='新规则的源骨')
+    reference_bone: StringProperty(name='新规则的参考骨')
+    input_axis: EnumProperty(name='记录输入轴', items=tuple((a, a, '') for a in 'XYZ'), default='X')
+
+    def invoke(self, context, event):
+        try:
+            _, project = _current(context)
+            if project.pose_drivers:
+                rule = _rule(project)
+                self.source_bone, self.reference_bone = rule.source_bone, rule.reference_bone
+                self.input_axis = rule.input_axis
+                if rule.source_bone:
+                    return self.execute(context)
+            return context.window_manager.invoke_props_dialog(self)
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+    def draw(self, context):
+        for name in ('source_bone', 'reference_bone'):
+            self.layout.prop_search(self, name, context.object.data, 'bones')
+        self.layout.prop(self, 'input_axis', expand=True)
+
+    def execute(self, context):
+        try:
+            owner, project = _current(context)
+            selected = [bone.name for bone in context.selected_pose_bones or ()]
+            if owner != context.object or owner.mode != 'POSE' or not selected:
+                raise PoseDriverError('请在姿态模式选中要录姿的衣物骨')
+            by_name = {r.target_bone: r for r in project.pose_drivers}
+            if len(project.pose_drivers) + len(set(selected) - by_name.keys()) > 64:
+                raise PoseDriverError('衣物姿态规则超过64条')
+            template = _rule(project) if project.pose_drivers else None
+            matrices = snapshot(owner)
+            original_count = len(project.pose_drivers)
+            updates = []
+            try:
+                for name in selected:
+                    if name not in by_name:
+                        if name in ownership.pose_driver_target_bones(project, owner.data.bones):
+                            raise PoseDriverError(f'{name} 仍有旧姿态标记，请先检查原驱动')
+                        if self.source_bone not in owner.data.bones:
+                            raise PoseDriverError('请为新规则指定已有的源骨')
+                        r = _add_rule(owner, project, name)
+                        r.source_bone, r.reference_bone = self.source_bone, self.reference_bone
+                        if template and (r.source_bone, r.reference_bone) == (template.source_bone, template.reference_bone):
+                            for key in ('combination', 'secondary_bone', 'calibrated', 'calibration_binding',
+                                        'neutral_primary', 'neutral_secondary'):
+                                setattr(r, key, getattr(template, key))
+                            for axis in 'XYZ':
+                                src, dest = axis_curve(template, axis), axis_curve(r, axis)
+                                dest.invert_input, dest.invert_secondary = src.invert_input, src.invert_secondary
+                                dest.secondary_axis, dest.interpolation = src.secondary_axis, src.interpolation
+                                dest.tangent_limit = src.tangent_limit
+                        by_name[name] = r
+                validate(owner)
+                # Plan every edit against a single immutable pose snapshot before writing any existing rule.
+                i = 'XYZ'.index(self.input_axis)
+                for name in selected:
+                    r = by_name[name]
+                    if not r.enabled:
+                        raise PoseDriverError(f'{name} 的规则已停用')
+                    primary, secondary = input_vectors(owner, r, matrices, manual=False)
+                    other = _mapped_response(r, primary, secondary, skip=i)
+                    divisor = 2 if r.combination == 'ADD' else 1
+                    desired = [a - b for a, b in zip(_target_offset(owner, matrices, name), other)]
+                    if any(abs(a) > 180.0001 for a in desired):
+                        raise PoseDriverError(f'{name}：当前其他两轴贡献过大，目标超出本轴可录入的角度范围')
+                    values = tuple(max(-180., min(180., a)) / divisor for a in desired)
+                    angles = [primary[i]]
+                    if secondary and abs(secondary[i] - primary[i]) > 1.e-4:
+                        angles.append(secondary[i])
+                    channel = axis_curve(r, self.input_axis)
+                    points = [(angle, next((j for j, p in enumerate(channel.samples)
+                                           if abs(p.input_angle - angle) <= 1.e-4), None)) for angle in angles]
+                    if len(channel.samples) + sum(j is None for _, j in points) > 256:
+                        raise PoseDriverError(f'{name}：每轴最多支持256个采样点')
+                    updates.append((r, channel, points, values))
+            except Exception:
+                for j in reversed(range(original_count, len(project.pose_drivers))):
+                    unmark_target(owner, project.pose_drivers[j])
+                    project.pose_drivers.remove(j)
+                raise
+            for r, channel, points, values in updates:
+                for angle, j in points:
+                    if j is None:
+                        j = len(channel.samples)
+                        p = channel.samples.add()
+                        p.input_angle = angle
+                        p.name = f'{angle:g}°'
+                    channel.samples[j].output_xyz = values
+                    channel.sample_index = j
+                r.input_axis = self.input_axis
+            project.show_pose_drivers = True
+            self.report({'INFO'}, f'已记录 {len(updates)} 根衣物骨的姿态')
+            return {'FINISHED'}
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+
 class HD2PB_OT_pose_driver_edit(Operator):
     bl_idname = 'hd2pb.pose_driver_edit'
     bl_label = '编辑衣物姿态驱动'
@@ -326,21 +590,7 @@ class HD2PB_OT_pose_driver_edit(Operator):
             owner, project = _current(context)
             if self.action == 'ADD':
                 active = creation_target(context, owner)
-                names = {r.name for r in project.pose_drivers}
-                base = f'{active.name}_衣物姿态驱动'
-                name, number = base, 2
-                while name in names:
-                    name = f'{base}_{number}'
-                    number += 1
-                rule = project.pose_drivers.add()
-                try:
-                    rule.name, rule.target_bone = name, active.name
-                    initialize_axes(rule)
-                    mark_target(owner, rule)
-                except Exception:
-                    unmark_target(owner, rule)
-                    project.pose_drivers.remove(len(project.pose_drivers) - 1)
-                    raise
+                _add_rule(owner, project, active.name)
                 project.pose_driver_index = len(project.pose_drivers) - 1
                 project.show_pose_drivers = True
                 return {'FINISHED'}
@@ -365,9 +615,10 @@ class HD2PB_OT_pose_driver_edit(Operator):
                 channel.sample_index = max(0, min(channel.sample_index, len(channel.samples) - 1))
             elif self.action == 'SORT':
                 points = sorted(channel.samples, key=lambda p: p.input_angle)
-                payload = [(p.name, p.input_angle, tuple(p.output_xyz)) for p in points]
-                for sample, (name, x, xyz) in zip(channel.samples, payload):
-                    sample.name, sample.input_angle, sample.output_xyz = name, x, xyz
+                payload = [(p.name, p.input_angle, tuple(p.output_xyz), p.use_manual_tangent, tuple(p.tangent_xyz))
+                           for p in points]
+                for sample, values in zip(channel.samples, payload):
+                    sample.name, sample.input_angle, sample.output_xyz, sample.use_manual_tangent, sample.tangent_xyz = values
                 channel.sample_index = 0
             elif self.action == 'REST':
                 rule.calibrated = False
@@ -398,12 +649,7 @@ class HD2PB_OT_pose_driver_edit(Operator):
                     bone = owner.data.bones.get(rule.target_bone)
                     if bone is None:
                         raise PoseDriverError('请先指定衣物目标骨')
-                    current, rest = matrices[bone.name], bone.matrix_local
-                    if bone.parent:
-                        current = matrices[bone.parent.name].inverted() @ current
-                        rest = bone.parent.matrix_local.inverted() @ rest
-                    delta = rest.to_quaternion().inverted() @ current.to_quaternion()
-                    output_value = tuple(math.degrees(v) for v in delta.to_euler('XYZ'))
+                    output_value = _target_offset(owner, matrices, bone.name)
                 # Commit only after both captures validate; an error never half-updates a sample.
                 if input_value is not None:
                     sample.input_angle = input_value
@@ -451,6 +697,7 @@ def draw(layout, context, owner, project):
         except PoseDriverError:
             add.enabled = False
         _button(add, 'ADD', '为选中衣物骨创建驱动', 'ADD')
+        box.operator('hd2pb.capture_pose_row', text='录入选中裙骨的整排姿态', icon='KEY_HLT')
     else:
         box.label(text='创建驱动：切换姿态模式并只选一根衣物骨', icon='INFO')
     if project.pose_drivers:
@@ -458,7 +705,7 @@ def draw(layout, context, owner, project):
     if not project.pose_drivers:
         box.label(text='使用已有衣物骨；不会自动加骨或改权重')
         if motion_preview.active():
-            box.operator('hd2pb.motion_preview_stop', icon='PAUSE')
+            motion_preview.draw_playback_controls(box)
         return
     box.template_list('HD2PB_UL_pose_drivers', '', project, 'pose_drivers', project, 'pose_driver_index', rows=3)
     if project.pose_driver_index >= len(project.pose_drivers):
@@ -481,9 +728,16 @@ def draw(layout, context, owner, project):
     box.label(text='输入中立：' + ('已记录姿态' if rule.calibrated else '骨架 Rest'))
     box.label(text=f'衣物目标骨：{rule.target_bone}（紫色标记）', icon='BONE_DATA')
     box.prop(rule, 'influence')
+    box.prop(rule, 'chain_falloff')
+    if rule.chain_falloff:
+        box.prop(rule, 'falloff_mode')
+        box.prop(rule, 'tip_influence')
     box.label(text='三轴曲线输出逐分量相加 → Rest + XYZ 旋转')
     box.label(text='0° 通常设零输出，避免中立偏置重复相加')
     box.prop(rule, 'input_axis', text='编辑输入轴', expand=True)
+    box.prop(channel, 'interpolation')
+    if channel.interpolation == 'HERMITE':
+        box.prop(channel, 'tangent_limit')
     box.prop(channel, 'invert_input')
     if rule.combination != 'SINGLE':
         row = box.row(align=True)
@@ -491,6 +745,17 @@ def draw(layout, context, owner, project):
         row.prop(channel, 'invert_secondary')
     box.label(text=f'{rule.input_axis} 轴独立采样 → 目标局部 X / Y / Z（度）')
     box.template_list('HD2PB_UL_pose_samples', rule.input_axis, channel, 'samples', channel, 'sample_index', rows=5)
+    if channel.interpolation == 'HERMITE' and 0 <= channel.sample_index < len(channel.samples):
+        sample = channel.samples[channel.sample_index]
+        box.prop(sample, 'use_manual_tangent', text='当前采样使用手动切线')
+        if sample.use_manual_tangent:
+            box.prop(sample, 'tangent_xyz')
+        try:
+            points, slopes = curve_data(channel)
+            i = next(i for i, (angle, _) in enumerate(points) if angle == sample.input_angle)
+            box.label(text='生效切线 XYZ（度/度） ' + ' / '.join(f'{v:.3g}' for v in slopes[i]))
+        except PoseDriverError as exc:
+            box.label(text=str(exc), icon='ERROR')
     row = box.row(align=True)
     _button(row, 'ADD_SAMPLE', '添加点', 'ADD')
     _button(row, 'REMOVE_SAMPLE', '删除点', 'REMOVE')
@@ -500,15 +765,16 @@ def draw(layout, context, owner, project):
     _button(row, 'CAPTURE_OUTPUT', '记录目标 XYZ')
     _button(box, 'CAPTURE_BOTH', '记录当前轴输入 + 目标 XYZ', 'KEY_HLT')
     box.label(text='采样请调整原骨架，其他输入轴保持中立；预览副本只读')
-    box.label(text='线性插值，越界夹端点；采样角度不得重复')
+    box.label(text='越界输入取端点，采样角度须唯一')
     box.prop(rule, 'use_manual_input')
     if rule.use_manual_input:
         box.prop(rule, 'test_xyz')
         if rule.combination != 'SINGLE':
             box.prop(rule, 'test_secondary_xyz')
     box.prop(project, 'motion_preview_show_armature')
+    motion_preview.draw_builtin_controls(box, project)
     if motion_preview.active():
-        box.operator('hd2pb.motion_preview_stop', icon='PAUSE')
+        motion_preview.draw_playback_controls(box)
     else:
         row = box.row(align=True)
         op = row.operator('hd2pb.motion_preview_start', text='仅看目标姿态', icon='PLAY')
@@ -529,4 +795,4 @@ def draw(layout, context, owner, project):
         box.label(text=f'目标 XYZ：{fmt(output)}')
 
 
-CLASSES = (HD2PB_OT_pose_driver_edit, HD2PB_UL_pose_drivers, HD2PB_UL_pose_samples)
+CLASSES = (HD2PB_OT_pose_driver_edit, HD2PB_OT_capture_pose_row, HD2PB_UL_pose_drivers, HD2PB_UL_pose_samples)

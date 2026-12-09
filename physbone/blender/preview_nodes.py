@@ -28,6 +28,7 @@ _GROUP_NAMES = {
     "COLLIDER_PLANE": "HD2PB_GN_ColliderPlane",
     "LIMIT": "HD2PB_GN_AngleLimit",
     "LINK_COLLISION": "HD2PB_GN_LinkCollision",
+    "SEGMENT": "HD2PB_GN_TaperedSegment",
 }
 
 
@@ -179,12 +180,14 @@ def _build_chain(group):
     )
 
 
-def _build_capsule_hull(group):
+def _build_capsule_hull(group, *, tapered=False):
     """把两点 Hook Curve 转成无 Boolean 接缝的平滑胶囊。"""
 
     _socket(group, SOCKET_GEOMETRY, "INPUT", "NodeSocketGeometry")
     _socket(group, SOCKET_GEOMETRY, "OUTPUT", "NodeSocketGeometry")
     _socket(group, "Radius", "INPUT", "NodeSocketFloat")
+    if tapered:
+        _socket(group, "End Radius", "INPUT", "NodeSocketFloat")
     _socket(group, SOCKET_MATERIAL, "INPUT", "NodeSocketMaterial")
     group_input, group_output = _io(group)
 
@@ -202,15 +205,27 @@ def _build_capsule_hull(group):
         sphere.inputs["Segments"].default_value = 24
     if sphere.inputs.get("Rings"):
         sphere.inputs["Rings"].default_value = 12
-    sphere_transform = group.nodes.new("GeometryNodeTransform")
-    sphere_transform.location = (-220, -220)
-    scale = _combine_xyz(group, "Radius", group_input, location=(-480, -390))
-    _link(group, sphere, "Mesh", sphere_transform, "Geometry")
-    _link(group, scale, "Vector", sphere_transform, "Scale")
     instances = group.nodes.new("GeometryNodeInstanceOnPoints")
     instances.location = (20, 20)
     _link(group, curve_points, "Points", instances, "Points")
-    _link(group, sphere_transform, "Geometry", instances, "Instance")
+    if tapered:
+        # Convex hull of the two endpoint spheres gives the support volume
+        # of a linearly interpolated radius along the bone.
+        index = group.nodes.new("GeometryNodeInputIndex")
+        radius = group.nodes.new("GeometryNodeSwitch")
+        radius.input_type = "FLOAT"
+        _link(group, index, "Index", radius, "Switch")
+        _link(group, group_input, "Radius", radius, "False")
+        _link(group, group_input, "End Radius", radius, "True")
+        _link(group, radius, "Output", instances, "Scale")
+        _link(group, sphere, "Mesh", instances, "Instance")
+    else:
+        sphere_transform = group.nodes.new("GeometryNodeTransform")
+        sphere_transform.location = (-220, -220)
+        scale = _combine_xyz(group, "Radius", group_input, location=(-480, -390))
+        _link(group, sphere, "Mesh", sphere_transform, "Geometry")
+        _link(group, scale, "Vector", sphere_transform, "Scale")
+        _link(group, sphere_transform, "Geometry", instances, "Instance")
     realize = group.nodes.new("GeometryNodeRealizeInstances")
     realize.location = (250, 20)
     _link(group, instances, "Instances", realize, "Geometry")
@@ -362,10 +377,11 @@ def _builder_for(kind):
         "COLLIDER_PLANE": _build_plane,
         "LIMIT": _build_limit,
         "LINK_COLLISION": _build_link_collision,
+        "SEGMENT": lambda group: _build_capsule_hull(group, tapered=True),
     }[kind]
 
 
-def _structure_signature(group):
+def _structure_signature(group, *, older_sockets=False, omit=()):
     """Return a deterministic structural signature for one generated node tree."""
 
     interface = tuple(
@@ -379,19 +395,53 @@ def _structure_signature(group):
             if getattr(item, "item_type", None) == "SOCKET"
         )
     )
-    nodes = tuple(sorted((node.name, node.bl_idname) for node in group.nodes))
-    links = tuple(
-        sorted(
-            (
-                link.from_node.name,
-                link.from_socket.name,
-                link.to_node.name,
-                link.to_socket.name,
-            )
-            for link in group.links
-        )
-    )
+    def socket_name(socket):
+        if older_sockets and socket.node.bl_idname == "GeometryNodeSetShadeSmooth" and socket.name == "Mesh":
+            return "Geometry"
+        return socket.name
+
+    nodes = tuple(sorted((node.name, node.bl_idname) for node in group.nodes if node not in omit))
+    links = tuple(sorted(
+        (link.from_node.name, socket_name(link.from_socket), link.to_node.name, socket_name(link.to_socket))
+        for link in group.links if link.from_node not in omit and link.to_node not in omit
+    ))
     return repr((interface, nodes, links))
+
+
+def _blender_radius_bridge(group):
+    # Opening a 4.0 file in 4.5+ inserts a radius-or-one shim into Curve to Mesh.
+    # Recognize only those two nodes, their exact settings and all three links.
+    for node in group.nodes:
+        if node.bl_idname != "GeometryNodeCurveToMesh":
+            continue
+        scale = node.inputs.get("Scale")
+        if scale is None or not scale.is_linked:
+            continue
+        switch = scale.links[0].from_node
+        if (switch.bl_idname != "GeometryNodeSwitch" or switch.input_type != 'FLOAT'
+                or len(switch.outputs[0].links) != 1 or switch.inputs["False"].is_linked
+                or switch.inputs["False"].default_value != 1):
+            continue
+        cond, value = switch.inputs["Switch"].links, switch.inputs["True"].links
+        if not cond or not value or cond[0].from_node != value[0].from_node:
+            continue
+        attr = cond[0].from_node
+        if (attr.bl_idname == "GeometryNodeInputNamedAttribute" and attr.data_type == 'FLOAT'
+                and not attr.inputs["Name"].is_linked and attr.inputs["Name"].default_value == "radius"
+                and cond[0].from_socket.name == "Exists" and value[0].from_socket.name == "Attribute"
+                and len(attr.outputs["Exists"].links) == len(attr.outputs["Attribute"].links) == 1):
+            return (attr, switch)
+    return ()
+
+
+def _signature_matches(group):
+    signature = group.get(GN_SIGNATURE_KEY)
+    if signature == _structure_signature(group):
+        return True
+    if bpy.app.version >= (5, 0, 0) and signature == _structure_signature(group, older_sockets=True):
+        return True
+    bridge = _blender_radius_bridge(group)
+    return bool(bridge and signature == _structure_signature(group, older_sockets=True, omit=bridge))
 
 
 def _critical_defaults_valid(group, kind):
@@ -433,7 +483,7 @@ def is_owned_node_group(group, kind=None, *, current_version=True):
         return True
     return bool(
         group.get(GN_SCHEMA_KEY) == GN_VERSION
-        and group.get(GN_SIGNATURE_KEY) == _structure_signature(group)
+        and _signature_matches(group)
         and _critical_defaults_valid(group, group.get(GN_KIND_KEY))
     )
 

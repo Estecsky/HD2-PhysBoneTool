@@ -64,6 +64,8 @@ class ChainInput(ChainRequired, total=False):
     collision_mask: int
     root_swing: bool
     local_bend: bool
+    tail_recovery: bool
+    dynamic_follow: float
 
 
 class ColliderRequired(TypedDict):

@@ -753,6 +753,9 @@ class SingletonUpdater:
         native = sys.modules.get(self._addon_package + ".physbone.core.native_preview")
         if native is not None and getattr(native, "_LIBRARIES", {}):
             raise safe_installer.InstallError("物理预览 DLL 已加载；请保存工程并重启 Blender，在开启预览前更新")
+        motion = sys.modules.get(self._addon_package + ".physbone.blender.motion_preview")
+        if motion is not None and motion.active():
+            raise safe_installer.InstallError("动作预览仍在运行，请先结束预览，再安装更新")
         hook = getattr(self, "before_install", None)
         if callable(hook):
             hook()

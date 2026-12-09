@@ -14,13 +14,18 @@ provided in the private research worktree. Its original MIT terms are retained v
 `physbone/LICENSE`. The model and validation modules are non-transforming HD2PhysBoneTool
 integration facades around that producer; this notice does not replace any other component's terms.
 
-## Native motion preview
+## Patch motion preview
 
-`bin/HD2PhysBonePreview.dll` compiles the HD2 Independent Rig Runtime's math,
-Rig parser, HD2PHY1 parser and SpringBone solver with a standalone preview ABI.
-It contains no ReShade or game code. The same MIT terms in `physbone/LICENSE`
-cover these modules. `bin/HD2PhysBonePreview.build.json` records the binary and
-source-input SHA-256 hashes for comparison with the companion game build.
+The motion preview uses the packaged IAS Patch solver resources
+`bin/HD2ContactPhysics.lua` and `bin/HD2ContactRuntime.lua`.
+`bin/HD2PatchPreview.build.json` records their release and SHA-256 hashes for
+comparison with the companion game build. The MIT terms in `physbone/LICENSE`
+cover the HD2PHY1 integration modules.
+
+## Lua 5.1.5
+
+The patch motion preview runs Lua 5.1.5 from Lua.org, PUC-Rio.
+Its MIT license is included in `bin/Lua51-COPYRIGHT.txt`.
 
 ## Preprocessed VRM physics conversion
 

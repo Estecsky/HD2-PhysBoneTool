@@ -330,4 +330,110 @@ def draw_mask_field(layout, entity, field, *, parent=None):
     if inherited: layout.label(text='继承骨链（编辑时需明确启用节点覆盖）', icon='LINKED')
 
 
-CLASSES = (HD2PB_OT_edit_collision_mask, HD2PB_OT_preview_focus)
+_LIMIT_AXIS_ITEMS = []  # Blender 动态枚举要求保留返回字符串的 Python 引用。
+
+
+def _limit_axis_items(_self, context):
+    rows = []
+    owner = ownership.project_owner(context)
+    if owner is not None:
+        project = owner.data.hd2pb_project
+        for chain in project.chains:
+            for index, node in enumerate(chain.nodes):
+                if index == 0 or node.limit_kind == 'NONE':
+                    continue
+                label = f'{chain.display_name} / {node.bone_name}'
+                if index == 1:
+                    label += '（起始驱动骨角限）'
+                rows.append((node.uuid, label,
+                             f'{chain.nodes[index - 1].bone_name} → {node.bone_name}', len(rows)))
+    if rows != _LIMIT_AXIS_ITEMS:
+        _LIMIT_AXIS_ITEMS[:] = rows
+    return _LIMIT_AXIS_ITEMS
+
+
+class HD2PB_OT_select_limit_axis(Operator):
+    bl_idname = 'hd2pb.select_limit_axis'
+    bl_label = '按骨名查找角限轴'
+    bl_description = '按骨链或骨名搜索，单独显示并选中该角限轴；按 R 旋转，或使用旋转工具调整朝向'
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_property = 'limit_choice'
+
+    node_uuid: StringProperty(name='节点标识', options={'HIDDEN', 'SKIP_SAVE'})
+    project_uuid: StringProperty(name='项目标识', options={'HIDDEN', 'SKIP_SAVE'})
+    limit_choice: EnumProperty(name='角限轴', items=_limit_axis_items, options={'SKIP_SAVE'})
+
+    def invoke(self, context, _event):
+        if self.node_uuid:
+            return self.execute(context)
+        owner = ownership.project_owner(context)
+        if owner is None or not _limit_axis_items(self, context):
+            self.report({'WARNING'}, '当前项目没有已启用的模拟节点角限')
+            return {'CANCELLED'}
+        self.project_uuid = owner.data.hd2pb_project.project_uuid
+        context.window_manager.invoke_search_popup(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        try:
+            from . import controllers
+            owner = ownership.project_owner(context)
+            project = ownership.ensure_authoring_owner(owner)
+            if self.project_uuid and project.project_uuid != self.project_uuid:
+                raise ValueError('搜索期间活动物理项目已变化，请重新查找角限轴')
+            uuid = self.node_uuid or self.limit_choice
+            found = ownership.find_entity(project, properties.ENTITY_NODE, uuid)
+            if found is None:
+                raise ValueError('该角限节点已经不存在，请重新选择')
+            node, chain = found
+            index = next(i for i, item in enumerate(chain.nodes) if item.uuid == uuid)
+            if index == 0 or node.limit_kind == 'NONE':
+                raise ValueError('该节点没有可编辑的角限')
+            # 先验证唯一的正式轴，损坏或重复的预览不会改变显示设置与选区。
+            projection = preview.build_project_index(owner)
+            axes = projection['previews'].get(
+                (properties.ENTITY_NODE, uuid, properties.PREVIEW_NODE_LIMIT_AXIS), ())
+            if len(axes) != 1:
+                raise ValueError('该节点没有唯一角限轴，请先修复实体预览')
+            preview.validate_selectable_preview(
+                projection, axes[0], properties.ENTITY_NODE, properties.PREVIEW_NODE_LIMIT_AXIS)
+            ownership.remember_project_owner(context, owner)
+            controllers.select_entity_controller(
+                context, owner, properties.ENTITY_NODE, uuid, limit_axis=True)
+            with preview.suspend_updates():
+                project.preview_enabled = True
+                project.preview_limit_scope = 'NODE'
+                project.preview_isolate_entity_uuid = ''
+                if index == 1:
+                    project.preview_show_driver_limits = True
+                else:
+                    project.preview_show_limits = True
+            preview.flush_now()
+            return {'FINISHED'}
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+
+def draw_limit_edit_controls(layout, project):
+    box = layout.box()
+    header = box.row()
+    header.prop(project, 'show_limit_edit_controls', text='角限编辑', emboss=False,
+                icon='TRIA_DOWN' if project.show_limit_edit_controls else 'TRIA_RIGHT')
+    if not project.show_limit_edit_controls:
+        return
+    box.prop(project, 'preview_limit_scope', expand=True)
+    row = box.row()
+    row.operator_context = 'INVOKE_DEFAULT'
+    row.operator('hd2pb.select_limit_axis', text='查找角限轴…', icon='VIEWZOOM')
+    chain, node = preview.limit_edit_selection(project)
+    if project.preview_limit_scope != 'ALL':
+        if chain is None:
+            box.label(text='选择骨链或节点；也可按骨名查找', icon='INFO')
+        else:
+            box.label(text='当前链：' + chain.display_name, icon='CONSTRAINT_BONE')
+            if project.preview_limit_scope == 'NODE' and node is not None:
+                box.label(text='当前节点：' + node.bone_name, icon='BONE_DATA')
+
+
+CLASSES = (HD2PB_OT_edit_collision_mask, HD2PB_OT_preview_focus, HD2PB_OT_select_limit_axis)

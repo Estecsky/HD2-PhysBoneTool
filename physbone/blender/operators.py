@@ -209,17 +209,6 @@ def _active_profile(project):
 
 
 def _validate_new_chain(project, bones):
-    # Two creation entry points share this preflight, before canonical writes or
-    # automatic tail creation. New chains have root_swing=False: their first
-    # bone is a permitted animation anchor. Include disabled rules and Bone tags
-    # so renaming a marked bone cannot bypass target/physics mutual exclusion.
-    pose_targets = ownership.pose_driver_target_bones(project, bones)
-    conflicts = sorted({bone.name for bone in bones[1:]}.intersection(pose_targets))
-    if conflicts:
-        raise ownership.HD2PBError(
-            f"骨骼“{'、'.join(conflicts)}”已被衣物姿态驱动目标占用；"
-            "姿态目标骨与真正模拟骨互斥（禁用规则仍占用）；仅固定链根允许作为目标，不能创建此物理骨链"
-        )
     if not 2 <= len(bones) <= 64:
         raise ownership.HD2PBError(
             f"所选路径会生成 {len(bones) - 1} 个模拟节点；HD2PHY1 要求每条链为 1..63 个"
@@ -337,6 +326,7 @@ _NODE_FIELDS = (
     "reference_frame",
     "limit_frame",
     "limit_frame_valid",
+    "limit_follows_animation",
 )
 _CHAIN_FIELDS = (
     "uuid",
@@ -345,6 +335,7 @@ _CHAIN_FIELDS = (
     "group_mask",
     "collision_mask",
     "root_swing",
+    "patch_segments_enabled", "patch_segment_start", "patch_segment_count", "tail_recovery", "dynamic_follow",
     "local_bend",
 )
 _COLLIDER_FIELDS = (
@@ -357,6 +348,7 @@ _COLLIDER_FIELDS = (
     "group_mask",
     "collision_mask",
     "inside",
+    "origin_a", "origin_b", "origin_set",
     "a",
     "b",
     "radius",
@@ -385,6 +377,7 @@ _PROJECT_AUTHORING_FIELDS = (
     "preview_show_nodes",
     "preview_show_limits",
     "preview_show_driver_limits",
+    "preview_limit_scope",
     "preview_show_colliders",
     "preview_show_chain_links",
     "preview_show_link_collisions",
@@ -400,9 +393,11 @@ _PROJECT_AUTHORING_FIELDS = (
     "preview_show_collider_names",
     "preview_allow_collider_transform",
     "preview_chain_color",
+    "preview_segment_chain_color", "preview_segment_capsule_color", "preview_show_segment_capsules",
     "preview_node_color",
     "preview_limit_color",
     "preview_collider_color",
+    "preview_dynamic_collider_color",
     "preview_chain_link_color",
     "preview_link_collision_color",
     "preview_curve_radius",
@@ -1318,15 +1313,16 @@ def _selected_chain_groups(context):
     """严格解析物体模式中恰好两个正式 Chain Curve。"""
 
     selected = tuple(context.selected_objects or ())
-    if len(selected) != 2:
-        raise ownership.HD2PBError("请恰好选择两个不同骨链的彩色 Chain Curve")
+    if context.mode != "OBJECT" or len(selected) != 2:
+        raise ownership.HD2PBError("请在物体模式恰好选中两条不同的物理骨链曲线")
     resolved = []
     for obj in selected:
         if (
-            getattr(obj, "hd2pb_preview_kind", properties.PREVIEW_NONE)
+            obj.type != "CURVE"
+            or getattr(obj, "hd2pb_preview_kind", properties.PREVIEW_NONE)
             != properties.PREVIEW_CHAIN_CURVE
         ):
-            raise ownership.HD2PBError("创建链组连接时只能选择两个正式骨链曲线")
+            raise ownership.HD2PBError("请选择项目中两条正式骨链曲线")
         resolved.append(
             ownership.resolve_controller(
                 obj,
@@ -1348,23 +1344,13 @@ def _selected_chain_groups(context):
         )
     chains = [resolved[0][2], resolved[1][2]]
     if chains[0].uuid == chains[1].uuid:
-        raise ownership.HD2PBError("链组连接必须连接两条不同物理骨链")
+        raise ownership.HD2PBError("选中的曲线必须属于两条不同的物理骨链")
     order = {chain.uuid: index for index, chain in enumerate(project.chains)}
     chains.sort(key=lambda chain: order.get(chain.uuid, len(order)))
     return owner, project, chains[0], chains[1]
 
 
-class HD2PB_OT_add_chain_link(Operator):
-    """从物体模式选中的两条正式骨链建立组级共同运动连接。"""
-
-    bl_idname = "hd2pb.add_chain_link"
-    bl_label = "从两个已选骨链创建链组连接"
-    bl_description = (
-        "仅接受恰好两个不同的正式骨链曲线。创建后让两组模拟节点的平均物理偏移共同变化；"
-        "主连接允许两条链的模拟节点数不同，不会创建节点距离带"
-    )
-    bl_options = {"REGISTER", "UNDO"}
-
+class _SelectedChainCurves:
     @classmethod
     def poll(cls, context):
         if context.mode != "OBJECT":
@@ -1374,6 +1360,18 @@ class HD2PB_OT_add_chain_link(Operator):
             return True
         except (ownership.HD2PBError, AttributeError, ReferenceError, RuntimeError, TypeError):
             return False
+
+
+class HD2PB_OT_add_chain_link(_SelectedChainCurves, Operator):
+    """从物体模式选中的两条正式骨链建立组级共同运动连接。"""
+
+    bl_idname = "hd2pb.add_chain_link"
+    bl_label = "从两个已选骨链创建链组连接"
+    bl_description = (
+        "仅接受恰好两个不同的正式骨链曲线。创建后让两组模拟节点的平均物理偏移共同变化；"
+        "主连接允许两条链的模拟节点数不同，不会创建节点距离带"
+    )
+    bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         project = None
@@ -1562,6 +1560,57 @@ class HD2PB_OT_remove_chain_link(Operator):
             return _cancel(self, exc)
 
 
+def _append_collider(owner, project, bone_name, bone_name_b, kind, dynamic):
+    bone = owner.data.bones.get(bone_name) if bone_name else None
+    bone_b = owner.data.bones.get(bone_name_b) if bone_name_b else None
+    names = {
+        "SPHERE": "球形碰撞体",
+        "CAPSULE": "胶囊碰撞体",
+        "PLANE": "平面碰撞体",
+    }
+    if kind not in names:
+        raise ownership.HD2PBError("不支持的碰撞体形状")
+    collider = project.colliders.add()
+    collider.uuid = ownership.new_uuid()
+    used_names = {item.display_name for item in project.colliders[:-1]}
+    number = len(project.colliders)
+    while True:
+        stem = f"{names[kind]}_{number:03d}_"
+        if bone_name_b:
+            name = preview._fit_paired_id_name("", stem, bone_name, bone_name_b)
+        else:
+            name = preview._fit_id_name(stem + (bone_name or "Unit根"))
+        if name not in used_names:
+            break
+        number += 1
+    collider.display_name = name
+    collider.kind = kind
+    collider.attachment_mode = "DYNAMIC" if dynamic else "STATIC"
+    collider.bone_name = bone_name
+    collider.bone_name_b = bone_name_b if kind == "CAPSULE" else ""
+    if kind == "SPHERE":
+        collider.b = (0.0, 0.0, 1.0)
+    elif kind == "CAPSULE":
+        if bone_b is not None and bone is not None:
+            # 将第二端 Rest 头转换到首端骨骼局部空间；预览另外保留第二个
+            # Bone Hook，使姿态变化时两端仍分别跟随各自骨骼。
+            local_end = bone.matrix_local.inverted_safe() @ bone_b.matrix_local.translation
+            collider.b = tuple(float(value) for value in local_end)
+        else:
+            # 单骨胶囊的两个端点重合，视觉上是球体但语义仍保留 Capsule；
+            # Unit 根没有骨骼吸附，继续使用可读的局部 Y 轴默认长度。
+            collider.b = (
+                tuple(float(value) for value in collider.a)
+                if bone is not None
+                else (0.0, 0.2, 0.0)
+            )
+    else:
+        collider.b = (0.0, 0.0, 1.0)
+        collider.radius = 0.0
+    properties.capture_collider_origin(collider)
+    return collider
+
+
 def _execute_add_collider(
     operator,
     context,
@@ -1579,74 +1628,14 @@ def _execute_add_collider(
     try:
         project = ownership.ensure_authoring_owner(owner)
         ownership.remember_project_owner(context, owner)
-        bone = owner.data.bones.get(bone_name) if bone_name else None
-        bone_b = owner.data.bones.get(bone_name_b) if bone_name_b else None
-        if bone_name and bone is None:
-            raise ownership.HD2PBError(f"骨架中不存在碰撞体吸附骨“{bone_name}”")
-        if bone_name_b and bone_b is None:
-            raise ownership.HD2PBError(f"骨架中不存在胶囊终点骨“{bone_name_b}”")
-        if bone_name_b and kind != "CAPSULE":
-            raise ownership.HD2PBError("只有胶囊碰撞体可以使用第二端吸附骨")
-        if dynamic and bone_name_b:
-            raise ownership.HD2PBError("动态碰撞体暂不支持同时吸附两根骨骼")
-        # Bone ownership/existence is authoritative here; palette slots do not
-        # exist yet in the shared authoring workflow. Export still checks them.
-        simulated = {
-            node.bone_name
-            for chain in project.chains
-            for index, node in enumerate(chain.nodes)
-            if index > 0
-        }
-        if dynamic and not bone_name:
-            raise ownership.HD2PBError("动态碰撞体必须吸附一个模拟节点")
-        if dynamic and bone_name not in simulated:
-            raise ownership.HD2PBError(
-                f"动态碰撞体只能吸附本项目唯一的模拟节点；“{bone_name}”不属于模拟节点"
-            )
-        if dynamic and kind == "PLANE":
-            raise ownership.HD2PBError("动态碰撞体只支持球形或胶囊，不能创建无限平面")
-        if not dynamic and (bone_name in simulated or bone_name_b in simulated):
-            raise ownership.HD2PBError(
-                f"静态碰撞体不能跟随模拟骨骼“{bone_name or bone_name_b}”；"
-                "请选择固定骨，或使用“从活动模拟骨创建动态碰撞体”"
-            )
-        names = {
-            "SPHERE": "球形碰撞体",
-            "CAPSULE": "胶囊碰撞体",
-            "PLANE": "平面碰撞体",
-        }
-        if kind not in names:
-            raise ownership.HD2PBError("不支持的碰撞体形状")
+        issue = ownership.collider_attachment_issue(
+            owner, ownership.simulated_bone_names(project), kind, dynamic, bone_name, bone_name_b
+        )
+        if issue:
+            raise ownership.HD2PBError(issue)
         controllers.preflight_project_rebuild(owner, context_scene=context.scene)
         snapshot = _snapshot_project(project)
-        collider = project.colliders.add()
-        collider.uuid = ownership.new_uuid()
-        endpoint_label = bone_name if not bone_name_b else f"{bone_name}↔{bone_name_b}"
-        base_name = f"{names[kind]}_{len(project.colliders):03d}_{endpoint_label or 'Unit根'}"
-        collider.display_name = _unique_display_name(project.colliders[:-1], base_name)
-        collider.kind = kind
-        collider.attachment_mode = "DYNAMIC" if dynamic else "STATIC"
-        collider.bone_name = bone_name
-        collider.bone_name_b = bone_name_b if kind == "CAPSULE" else ""
-        if kind == "SPHERE":
-            collider.b = (0.0, 0.0, 1.0)
-        elif kind == "CAPSULE":
-            if bone_b is not None and bone is not None:
-                # 将第二端 Rest 头转换到首端骨骼局部空间；预览另外保留第二个
-                # Bone Hook，使姿态变化时两端仍分别跟随各自骨骼。
-                local_end = bone.matrix_local.inverted_safe() @ bone_b.matrix_local.translation
-                collider.b = tuple(float(value) for value in local_end)
-            else:
-                # 单骨胶囊的两个端点重合，视觉上是球体但语义仍保留 Capsule；
-                # Unit 根没有骨骼吸附，继续使用可读的局部 Y 轴默认长度。
-                collider.b = (
-                    tuple(float(value) for value in collider.a)
-                    if bone is not None
-                    else (0.0, 0.2, 0.0)
-                )
-        else:
-            collider.b = (0.0, 0.0, 1.0)
-            collider.radius = 0.0
+        collider = _append_collider(owner, project, bone_name, bone_name_b, kind, dynamic)
         controllers.rebuild_project_controllers(owner, context_scene=context.scene)
         project.collider_index = len(project.colliders) - 1
         _remember_navigation_after_commit(operator, context, owner)
@@ -1658,7 +1647,7 @@ def _execute_add_collider(
         mode_label = "动态" if dynamic else "静态"
         operator.report(
             {"INFO"},
-            f"已新增{mode_label}{names[kind]}“{collider.display_name}”，吸附到{attachment}",
+            f"已新增{mode_label}碰撞体“{collider.display_name}”，吸附到{attachment}",
         )
         return {"FINISHED"}
     except Exception as exc:
@@ -1704,9 +1693,44 @@ class HD2PB_OT_add_collider(Operator):
         return _execute_add_collider(self, context, owner, "", self.kind)
 
 
-class HD2PB_OT_create_collider_from_bone(Operator):
+class _CreateBoneCollider:
+    @classmethod
+    def poll(cls, context):
+        selected = tuple(getattr(context, "selected_pose_bones", None) or ())
+        return (
+            context.object is not None
+            and context.object.type == "ARMATURE"
+            and context.object.mode == "POSE"
+            and 1 <= len(selected) <= 2
+            and getattr(context, "active_pose_bone", None) in selected
+        )
+
+    def execute(self, context):
+        active = getattr(context, "active_pose_bone", None)
+        selected = tuple(getattr(context, "selected_pose_bones", None) or ())
+        if active is None or not 1 <= len(selected) <= 2:
+            return _cancel(self, ownership.HD2PBError("请选中一或两根骨，并确保其中一根为活动骨"))
+        other = next((bone for bone in selected if bone != active), None)
+        kind = "CAPSULE" if other is not None else self.kind
+        # Blender 对恰好两根选骨只可靠保留“最后选择者是活动骨”的信息；
+        # 因此非活动骨是先选起点，活动骨是最后选择的终点。
+        start = other if other is not None else active
+        end = active if other is not None else None
+        return _execute_add_collider(
+            self,
+            context,
+            context.object,
+            start.name,
+            kind,
+            bone_name_b=end.name if end is not None else "",
+            dynamic=self.dynamic,
+        )
+
+
+class HD2PB_OT_create_collider_from_bone(_CreateBoneCollider, Operator):
     """在姿态模式从一根或两根固定骨快速创建碰撞体。"""
 
+    dynamic = False
     bl_idname = "hd2pb.create_collider_from_bone"
     bl_label = "从活动骨创建碰撞体"
     bl_description = (
@@ -1723,82 +1747,85 @@ class HD2PB_OT_create_collider_from_bone(Operator):
         description="要从活动固定骨快速创建的碰撞体基础形状",
     )
 
-    @classmethod
-    def poll(cls, context):
-        selected = tuple(getattr(context, "selected_pose_bones", None) or ())
-        return (
-            context.object is not None
-            and context.object.type == "ARMATURE"
-            and context.object.mode == "POSE"
-            and 1 <= len(selected) <= 2
-            and getattr(context, "active_pose_bone", None) in selected
-        )
 
-    def execute(self, context):
-        active = getattr(context, "active_pose_bone", None)
-        selected = tuple(getattr(context, "selected_pose_bones", None) or ())
-        if active is None or not 1 <= len(selected) <= 2:
-            return _cancel(self, ownership.HD2PBError("请选中一或两根固定骨，并确保其中一根为活动骨"))
-        other = next((bone for bone in selected if bone != active), None)
-        kind = "CAPSULE" if other is not None else self.kind
-        # Blender 对恰好两根选骨只可靠保留“最后选择者是活动骨”的信息；
-        # 因此非活动骨是先选起点，活动骨是最后选择的终点。
-        start = other if other is not None else active
-        end = active if other is not None else None
-        return _execute_add_collider(
-            self,
-            context,
-            context.object,
-            start.name,
-            kind,
-            bone_name_b=end.name if end is not None else "",
-        )
+class HD2PB_OT_create_dynamic_collider_from_bone(_CreateBoneCollider, Operator):
+    """单节点可选形状，双选节点建立独立双端胶囊。"""
 
-
-class HD2PB_OT_create_dynamic_collider_from_bone(Operator):
-    """从姿态模式唯一活动模拟骨创建动态 Sphere/Capsule。"""
-
+    dynamic = True
     bl_idname = "hd2pb.create_dynamic_collider_from_bone"
-    bl_label = "从活动模拟骨创建动态碰撞体"
-    bl_description = (
-        "仅接受本项目唯一模拟节点，并创建随当前模拟姿态重建的动态球形或胶囊碰撞体；"
-        "动态无限平面、固定驱动骨和未纳入物理链的骨骼都会被拒绝"
-    )
+    bl_label = "从选中物理节点创建动态碰撞体"
+    bl_description = "单选物理节点创建球、胶囊或平面；双选物理节点创建胶囊，活动骨是终点"
     bl_options = {"REGISTER", "UNDO"}
 
-    kind: EnumProperty(
-        name="动态碰撞体形状",
-        items=(
-            ("SPHERE", "动态球形", "从当前模拟节点创建动态球形碰撞体"),
-            ("CAPSULE", "动态胶囊", "从当前模拟节点创建动态胶囊碰撞体"),
-        ),
-        default="SPHERE",
-        description="动态碰撞体只支持球形和胶囊",
-    )
+    kind: EnumProperty(name="动态碰撞体形状", items=properties.COLLIDER_KIND_ITEMS, default="SPHERE")
 
     @classmethod
     def poll(cls, context):
-        selected = tuple(getattr(context, "selected_pose_bones", None) or ())
-        return (
-            context.object is not None
-            and context.object.type == "ARMATURE"
-            and context.object.mode == "POSE"
-            and len(selected) == 1
-            and getattr(context, "active_pose_bone", None) == selected[0]
-        )
+        if not super().poll(context):
+            return False
+        simulated = ownership.simulated_bone_names(context.object.data.hd2pb_project)
+        return all(b.name in simulated for b in context.selected_pose_bones)
+
+
+class HD2PB_OT_create_dynamic_colliders_between_chains(_SelectedChainCurves, Operator):
+    bl_idname = "hd2pb.create_dynamic_colliders_between_chains"
+    bl_label = "配对选中的两条骨链曲线"
+    bl_description = "在两条选中曲线的同序物理节点间创建动态胶囊，到较短链末端结束，已有胶囊保留"
+    bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        active = getattr(context, "active_pose_bone", None)
-        if active is None:
-            return _cancel(self, ownership.HD2PBError("请只选择一根活动模拟骨"))
-        return _execute_add_collider(
-            self,
-            context,
-            context.object,
-            active.name,
-            self.kind,
-            dynamic=True,
-        )
+        project = snapshot = None
+        try:
+            owner, project, left, right = _selected_chain_groups(context)
+            left_nodes = left.nodes[0 if left.root_swing else 1:]
+            right_nodes = right.nodes[0 if right.root_swing else 1:]
+            existing = {
+                frozenset((c.bone_name, c.bone_name_b))
+                for c in project.colliders
+                if c.attachment_mode == "DYNAMIC" and c.kind == "CAPSULE" and c.bone_name_b
+            }
+            simulated = ownership.simulated_bone_names(project)
+            pending = []
+            for a, b in zip(left_nodes, right_nodes):
+                issue = ownership.collider_attachment_issue(
+                    owner, simulated, "CAPSULE", True, a.bone_name, b.bone_name
+                )
+                if issue:
+                    raise ownership.HD2PBError(issue)
+                pair = frozenset((a.bone_name, b.bone_name))
+                if pair not in existing:
+                    pending.append((a.bone_name, b.bone_name, min(a.radius, b.radius)))
+                    existing.add(pair)
+            if not pending:
+                self.report({"INFO"}, "所有对应节点已配对")
+                return {"FINISHED"}
+            controllers.preflight_project_rebuild(owner, context_scene=context.scene)
+            snapshot = _snapshot_project(project)
+            chain_ids = (left.uuid, right.uuid)
+            active_id = getattr(context.object, "hd2pb_entity_uuid", "")
+            for a, b, radius in pending:
+                collider = _append_collider(owner, project, a, b, "CAPSULE", True)
+                collider.radius = max(1.e-6, radius)
+            controllers.rebuild_project_controllers(owner, context_scene=context.scene)
+            project.collider_index = len(project.colliders) - 1
+        except Exception as exc:
+            if snapshot is not None:
+                return _cancel_with_rollback(self, project, snapshot, exc)
+            return _cancel(self, exc)
+
+        _remember_navigation_after_commit(self, context, owner)
+        # Rebuilding the projections replaced the selected objects. Restore the
+        # two curves by UUID so the user can repeat the operation after an edit.
+        index = preview.build_project_index(owner)
+        for chain_id in chain_ids:
+            key = (properties.ENTITY_CHAIN, chain_id, properties.PREVIEW_CHAIN_CURVE)
+            for curve in index["previews"].get(key, ()):
+                if curve.visible_get(view_layer=context.view_layer):
+                    curve.select_set(True)
+                    if chain_id == active_id:
+                        context.view_layer.objects.active = curve
+        self.report({"INFO"}, f"已在两条骨链曲线间创建 {len(pending)} 个动态胶囊")
+        return {"FINISHED"}
 
 
 class HD2PB_OT_remove_collider(Operator):
@@ -1898,7 +1925,7 @@ class HD2PB_OT_set_collider_bone(Operator):
     bl_label = "修改碰撞体吸附骨骼"
     bl_description = (
         "修改碰撞体吸附骨并同步唯一编辑投影。静态模式只允许 Unit 根或非模拟骨；"
-        "动态模式必须选择本项目唯一模拟节点，任何失败都不会留下部分修改"
+        "动态模式的两端分别选择本项目物理节点"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -1912,6 +1939,13 @@ class HD2PB_OT_set_collider_bone(Operator):
         description="静态模式可清空为 Unit 根；动态模式必须填写本项目模拟节点骨名",
     )
 
+    attachment_mode: EnumProperty(name="吸附模式", items=properties.COLLIDER_ATTACHMENT_ITEMS)
+
+    bone_name_b: StringProperty(
+        name="终点吸附骨",
+        description="双端胶囊的第二根骨。清空后两个端点都跟随起点骨",
+    )
+
     def invoke(self, context, _event):
         try:
             _owner, _project, collider, _parent = ownership.resolve_controller(
@@ -1920,6 +1954,8 @@ class HD2PB_OT_set_collider_bone(Operator):
             )
             self.collider_uuid = collider.uuid
             self.bone_name = collider.bone_name
+            self.bone_name_b = collider.bone_name_b
+            self.attachment_mode = collider.attachment_mode
             return context.window_manager.invoke_props_dialog(self, width=440)
         except Exception as exc:
             return _cancel(self, exc)
@@ -1930,9 +1966,12 @@ class HD2PB_OT_set_collider_bone(Operator):
         if owner is None:
             layout.label(text="所属骨架（Armature）已丢失", icon="ERROR")
             return
+        layout.prop(self, "attachment_mode")
         layout.prop_search(self, "bone_name", owner.data, "bones", text="吸附骨骼")
-        layout.label(text="静态模式：清空表示 Unit 根；不能选择模拟骨", icon="INFO")
-        layout.label(text="动态模式：必须选择模拟骨；只支持球形或胶囊")
+        collider = next((c for c in owner.data.hd2pb_project.colliders if c.uuid == self.collider_uuid), None)
+        if collider and (collider.kind == "CAPSULE" or collider.bone_name_b):
+            layout.prop_search(self, "bone_name_b", owner.data, "bones", text="终点吸附骨")
+        layout.label(text="动态模式的起点骨和终点骨都必须是物理节点", icon="INFO")
 
     def execute(self, context):
         try:
@@ -1945,44 +1984,48 @@ class HD2PB_OT_set_collider_bone(Operator):
             if collider is None:
                 raise ownership.HD2PBError("要修改的碰撞体 UUID 不存在")
             bone_name = self.bone_name.strip()
-            if bone_name and owner.data.bones.get(bone_name) is None:
-                raise ownership.HD2PBError(f"骨架中不存在吸附骨骼“{bone_name}”")
-            simulated = {
-                node.bone_name
-                for chain in project.chains
-                for index, node in enumerate(chain.nodes)
-                if index > 0
-            }
-            dynamic = collider.attachment_mode == "DYNAMIC"
-            if bone_name == "" and getattr(collider, "bone_name_b", ""):
-                raise ownership.HD2PBError("双端胶囊不能仅清空首端吸附骨；请先在参数中改为单端胶囊")
-            if dynamic and not bone_name:
-                raise ownership.HD2PBError("动态碰撞体必须吸附一个模拟节点，不能改为 Unit 根")
-            if dynamic and bone_name not in simulated:
-                raise ownership.HD2PBError(
-                    f"动态碰撞体只能吸附本项目唯一模拟节点；“{bone_name}”不是模拟节点"
-                )
-            if dynamic and collider.kind == "PLANE":
-                raise ownership.HD2PBError("动态碰撞体不能使用无限平面")
-            if not dynamic and bone_name in simulated:
-                raise ownership.HD2PBError(
-                    f"静态碰撞体不能跟随模拟骨骼“{bone_name}”"
-                )
+            old_a, old_b = collider.bone_name, collider.bone_name_b
+            bone_b = self.bone_name_b.strip() if self.properties.is_property_set("bone_name_b") else old_b
+            old_mode = collider.attachment_mode
+            mode = self.attachment_mode if self.properties.is_property_set("attachment_mode") else old_mode
+            issue = ownership.collider_attachment_issue(
+                owner, ownership.simulated_bone_names(project), collider.kind, mode == "DYNAMIC", bone_name, bone_b
+            )
+            if issue:
+                raise ownership.HD2PBError(issue)
+            old_offset, old_origin = tuple(collider.b), tuple(collider.origin_b)
+            bones = owner.data.bones
 
-            previous = collider.bone_name
-            collider.bone_name = bone_name
-            previous_b = tuple(collider.b)
+            def rebind_b(vector):
+                if bone_b:
+                    start = bones[bone_name].matrix_local
+                    end = bones[bone_b].matrix_local
+                    head = start.inverted_safe() @ end.translation
+                    if not old_b:
+                        return head
+                    if mode == "DYNAMIC":
+                        local = adapter_v1.dynamic_endpoint_offset(
+                            bones[old_a].matrix_local, bones[old_b].matrix_local, vector
+                        )
+                        return head + (start.to_3x3().inverted() @ (end.to_3x3() @ local))
+                point = Vector(vector)
+                if old_a:
+                    point = bones[old_a].matrix_local @ point
+                if old_b and bone_b and bone_b != old_b:
+                    point = bones[bone_b].matrix_local @ (bones[old_b].matrix_local.inverted() @ point)
+                return bones[bone_name].matrix_local.inverted() @ point if bone_name else point
+
             try:
+                collider.bone_name, collider.bone_name_b = bone_name, bone_b
+                collider.attachment_mode = mode
+                if (old_b or bone_b) and (old_a, old_b) != (bone_name, bone_b):
+                    collider.b = rebind_b(old_offset)
+                    collider.origin_b = rebind_b(old_origin)
                 controllers.sync_collider_controller(owner, collider, bone_name)
-                if collider.kind == "CAPSULE" and getattr(collider, "bone_name_b", "") and bone_name:
-                    first_bone = owner.data.bones.get(bone_name)
-                    second_bone = owner.data.bones.get(collider.bone_name_b)
-                    if first_bone is not None and second_bone is not None:
-                        endpoint = first_bone.matrix_local.inverted_safe() @ second_bone.matrix_local.translation
-                        collider.b = tuple(float(value) for value in endpoint)
             except Exception:
-                collider.bone_name = previous
-                collider.b = previous_b
+                collider.bone_name, collider.bone_name_b = old_a, old_b
+                collider.attachment_mode = old_mode
+                collider.b, collider.origin_b = old_offset, old_origin
                 raise
             attachment = f"骨骼“{bone_name}”" if bone_name else "Unit 根"
             self.report({"INFO"}, f"已把碰撞体“{collider.display_name}”吸附到{attachment}")
@@ -2228,6 +2271,7 @@ def _parameter_fields(entity_type):
             "reference_frame",
             "limit_frame",
             "limit_frame_valid",
+            "limit_follows_animation",
         ),
         properties.ENTITY_COLLIDER: ("kind", "group_mask", "collision_mask", "inside", "a", "b", "radius"),
         properties.ENTITY_CHAIN_LINK: ("coupling", "max_correction"),
@@ -2702,7 +2746,7 @@ class HD2PB_OT_preview_isolate(Operator):
         name="预览隔离动作",
         description="隔离当前实体，或清除隔离并恢复所有已启用分类",
         items=(("ISOLATE", "隔离当前实体", "只显示当前实体或当前骨链的预览"),
-               ("SHOW_ALL", "显示全部预览", "清除当前实体隔离状态")),
+               ("SHOW_ALL", "清除预览隔离", "清除当前实体隔离状态，保留角限显示范围")),
         default="ISOLATE",
     )
 
@@ -2712,7 +2756,7 @@ class HD2PB_OT_preview_isolate(Operator):
             project = ownership.ensure_authoring_owner(owner)
             if self.action == "SHOW_ALL":
                 project.preview_isolate_entity_uuid = ""
-                label = "已显示全部启用的物理骨预览"
+                label = "已清除物理骨预览隔离"
             else:
                 _owner, _project, entity, parent = ownership.resolve_controller(context.object)
                 entity_type = context.object.hd2pb_entity_type
@@ -2727,7 +2771,7 @@ class HD2PB_OT_preview_isolate(Operator):
                         "只有 Chain、Node、Collider、ChainLink 或 LinkCollision 可以作为隔离目标"
                     )
                 project.preview_isolate_entity_uuid = entity.uuid
-                label = "已隔离当前物理骨实体；可随时点击“显示全部预览”恢复"
+                label = "已隔离当前物理骨实体；可随时点击“清除预览隔离”恢复"
             preview.apply_project_style(owner)
             self.report({"INFO"}, label)
             return {"FINISHED"}
@@ -3837,6 +3881,7 @@ CLASSES = (
     HD2PB_OT_add_collider,
     HD2PB_OT_create_collider_from_bone,
     HD2PB_OT_create_dynamic_collider_from_bone,
+    HD2PB_OT_create_dynamic_colliders_between_chains,
     HD2PB_OT_remove_collider,
     HD2PB_OT_assign_profile,
     HD2PB_OT_set_collider_bone,

@@ -1407,7 +1407,7 @@ def register(bl_info):
     updater.backup_ignore_patterns = ["__pycache__", ".git"]
     # Replace shipped resources, never delete arbitrary user data.
     updater.overwrite_patterns = [
-        "*.py", "*.json", "*.blend", "*.dll", "*.pyd", "*.exe",
+        "*.py", "*.json", "*.blend", "*.dll", "*.pyd", "*.exe", "*.lua", "*.gz",
         "*.txt", "*.material", "*.png", "*.jpg", "*.md", "LICENSE",
     ]
     updater.remove_pre_update_patterns = []

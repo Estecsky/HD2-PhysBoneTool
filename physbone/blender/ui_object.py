@@ -5,7 +5,19 @@ from __future__ import annotations
 from bpy.types import Panel
 
 from . import ownership, properties
-from .authoring_ui_ops import draw_mask_field
+from .authoring_ui_ops import draw_mask_field, draw_limit_edit_controls
+
+
+def draw_chain_contacts(layout, project, chain):
+    layout.prop(chain, "patch_segments_enabled")
+    if chain.patch_segments_enabled:
+        row = layout.row(align=True)
+        row.prop(chain, "patch_segment_start")
+        row.prop(chain, "patch_segment_count")
+        layout.label(text=f"已启用 {len(properties.patch_segments(chain))} / {max(0,len(chain.nodes)-1)} 段")
+    if properties.has_dynamic_capsule(project):
+        layout.prop(chain, "dynamic_follow", slider=True)
+        layout.prop(chain, "tail_recovery")
 
 
 def _resolved(context, entity_type=None):
@@ -160,21 +172,15 @@ class HD2PB_PT_object_chain(Panel):
             context.object, properties.ENTITY_CHAIN
         )
         layout.prop(chain, "display_name")
+        draw_chain_contacts(layout, project, chain)
         draw_mask_field(layout, chain, "group_mask")
         draw_mask_field(layout, chain, "collision_mask")
         layout.label(text="所属组=我是谁；允许组=我能碰谁（双方都须允许）", icon="INFO")
         layout.label(text="支持组 1–31；按钮编号不等于掩码；普通允许组 0=关闭")
         layout.label(text="节点默认继承；单独设置的节点可以覆盖骨链规则")
-        root_is_target = bool(chain.nodes and chain.nodes[0].bone_name in
-                              ownership.pose_driver_target_bones(project, _owner.data.bones))
-        row = layout.row()
-        row.enabled = not root_is_target or chain.root_swing
-        row.prop(chain, "root_swing")
-        if root_is_target:
-            layout.label(text='链根已是姿态驱动目标：只允许固定根，不能开启根骨摆动', icon='INFO')
-        elif chain.root_swing_warning:
-            layout.label(text=chain.root_swing_warning, icon='ERROR')
+        layout.prop(chain, "root_swing")
         layout.prop(chain, "local_bend")
+        draw_limit_edit_controls(layout, project)
         layout.operator("hd2pb.append_tail_helper", icon="BONE_DATA").entity_uuid = chain.uuid
         current = next(
             (profile for profile in project.profiles if profile.uuid == chain.spring_profile_uuid),
@@ -257,6 +263,8 @@ class HD2PB_PT_object_node(Panel):
         collision.label(text="排除后允许穿过碰撞体；摆动与链约束仍保留", icon="INFO")
         layout.prop(node, "limit_kind")
         if node.limit_kind != "NONE":
+            if index > 0:
+                layout.prop(node, "limit_follows_animation")
             angle_labels = {
                 "CONE": "圆锥角限半角",
                 "HINGE": "铰链角限半角",
@@ -272,10 +280,13 @@ class HD2PB_PT_object_node(Panel):
                 layout.label(text=f"受限骨段：{chain.nodes[index - 1].bone_name} → {node.bone_name}", icon="ORIENTATION_LOCAL")
                 layout.label(text="若调整时未在视图发生变化，则调整的是驱动骨到首模拟节点的角限", icon="INFO")
                 layout.label(text="需在可见性中勾选显示完整骨链与显示驱动骨角度限制", icon="INFO")
-            layout.label(text="锥顶在骨段起点；旋转角限轴即可调整朝向，完整旋转会保存", icon="INFO")
+            if not node.limit_follows_animation:
+                layout.label(text="锥顶在骨段起点；旋转角限轴即可调整朝向，完整旋转会保存", icon="INFO")
+                edit = layout.operator('hd2pb.select_limit_axis', text='单独编辑此节点角限轴', icon='CON_ROTLIKE')
+                edit.node_uuid = node.uuid
         align = layout.column()
         align.operator_context = "INVOKE_DEFAULT"
-        align.enabled = index > 0 and node.limit_kind != "NONE" and (
+        align.enabled = index > 0 and node.limit_kind != "NONE" and not node.limit_follows_animation and (
             index < len(chain.nodes) - 1 or node.limit_kind == "CONE"
         )
         align.operator("hd2pb.align_limit_to_next", text="限制对齐实际受限 Rest 骨段", icon="ORIENTATION_LOCAL")
@@ -305,8 +316,13 @@ class HD2PB_PT_object_collider(Panel):
             context.object, properties.ENTITY_COLLIDER
         )
         layout.prop(collider, "display_name")
-        layout.prop(collider, "kind")
-        layout.prop(collider, "attachment_mode")
+        shape = layout.row()
+        shape.enabled = not collider.bone_name_b
+        shape.prop(collider, "kind")
+        if collider.bone_name_b:
+            layout.label(text="在“修改…”中清空第二根吸附骨即可更改形状")
+        mode = "动态" if collider.attachment_mode == "DYNAMIC" else "静态"
+        layout.label(text=f"吸附模式　{mode}")
         attachment = f"骨骼：{collider.bone_name}" if collider.bone_name else "Unit 根"
         row = layout.row(align=True)
         row.label(text=f"当前吸附：{attachment}", icon="BONE_DATA")
@@ -322,7 +338,7 @@ class HD2PB_PT_object_collider(Panel):
         )
         operator.collider_uuid = collider.uuid
         if collider.attachment_mode == "DYNAMIC":
-            layout.label(text="动态模式必须吸附唯一模拟节点，且只支持球形或胶囊", icon="PHYSICS")
+            layout.label(text="动态碰撞体跟随所选物理节点，双端胶囊可跨链", icon="PHYSICS")
         else:
             layout.label(text="静态模式可清空为 Unit 根，但不能吸附模拟骨", icon="INFO")
         draw_mask_field(layout, collider, "group_mask")
@@ -330,9 +346,12 @@ class HD2PB_PT_object_collider(Panel):
         layout.label(text="所属组=我是谁；允许组=我能碰谁；双方都须允许", icon="INFO")
         layout.label(text="31 个独立组；允许组 0=关闭此碰撞体")
         layout.prop(collider, "inside")
-        layout.prop(collider, "a")
-        if collider.kind != "SPHERE":
-            layout.prop(collider, "b")
+        layout.prop(collider, "world_offset")
+        if collider.kind == "CAPSULE":
+            layout.prop(collider, "world_offset_a")
+            layout.prop(collider, "world_offset_b")
+        elif collider.kind == "PLANE":
+            layout.prop(collider, "b", text="局部法线")
         radius = layout.column()
         radius.enabled = collider.kind != "PLANE"
         radius.prop(collider, "radius")

@@ -1,0 +1,15 @@
+{
+  "release": "RC3.7.22",
+  "package_sha256": "df85726a54e4521cd573848079fba7878268ea0e0d8bc220a271b21e6b22c6fe",
+  "resources": {
+    "HD2ContactPhysics.lua": {
+      "id": "fa6db91342370a87",
+      "sha256": "43992e1abbfe4dc52a376ed2bcaccbb9076bbe5440880e54e18298074e0bb38c"
+    },
+    "HD2ContactRuntime.lua": {
+      "id": "1c834d1b219517ad",
+      "sha256": "431cd8e3c70bfd6ee153fb0d59768bb636c084516c92e5be6809c04323c667ef"
+    }
+  },
+  "ias_reference_commit": "0cce6ee824a04305be42d0ca98f8b003a26d25e3"
+}

@@ -83,7 +83,7 @@ def prune(project, parents, consumers=None, available=None):
             omit('colliders', collider, 'missing_bone_or_mapping')
             continue
         dynamic = collider.get('attachment_mode') == 'DYNAMIC' or collider.get('dynamic', False)
-        if dynamic and collider.get(bone_key) not in simulated:
+        if dynamic and (collider.get(bone_key) not in simulated or not bound <= simulated):
             omit('colliders', collider, 'missing_simulated_attachment')
             continue
         users = {c[id_key] for c in chains if collides(c, collider)}
