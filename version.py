@@ -1,6 +1,6 @@
 """HD2PhysBoneTool 的唯一版本源。"""
 
-VERSION = (0, 9, 5)
+VERSION = (0, 9, 6)
 PRERELEASE = ()
 # PRERELEASE = ("dev", 1)
 

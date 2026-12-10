@@ -51,7 +51,7 @@ def check_document(document, *, cache_root=None, preview_factory=open_motion_pre
 
 def summary_lines(result):
     if result['status'] == 'PASS':
-        return [f"RC3.7.22 动力学短测通过。静止和小幅运动各 {result['frames_per_case']} 帧均收到完整的物理骨骼回写。"]
+        return [f"动力学短测通过。静止和小幅运动各 {result['frames_per_case']} 帧均收到完整的物理骨骼回写。"]
     if result['status'] == 'FAILED':
         lines = ['物理制作或动力学短测发现错误。']
         for row in result['cases']:

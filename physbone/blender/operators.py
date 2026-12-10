@@ -2222,7 +2222,7 @@ class HD2PB_OT_validate_project(Operator):
             from ..core import solver_check
             from .motion_preview import _document
             try:
-                document, _scale = _document(owner)
+                document, _scale = _document(owner, use_pose_drivers=False)
                 result = solver_check.check_document(document)
             except Exception as exc:
                 result = dict(status='INCOMPLETE', cases=[], reason=str(exc))
