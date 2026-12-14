@@ -39,14 +39,12 @@ def _navigation_entity(obj, project):
         if (obj is None or obj.hd2pb_owner_object != project.authoring_object
                 or obj.hd2pb_project_uuid != project.project_uuid):
             return None
-        _owner, resolved, entity, parent = ownership.resolve_controller(obj, require_unique=False)
+        _owner, resolved, entity, parent = ownership.resolve_controller(obj, require_unique=False, for_ui=True)
         if resolved != project:
             return None
         kind = obj.hd2pb_entity_type
         if kind == properties.ENTITY_NODE:
             kind, entity = properties.ENTITY_CHAIN, parent
-        elif kind == properties.ENTITY_LINK_COLLISION:
-            kind, entity = properties.ENTITY_CHAIN_LINK, parent
         return kind, entity.uuid
     except (ownership.HD2PBError, AttributeError, ReferenceError, RuntimeError, TypeError):
         return None
@@ -74,7 +72,7 @@ def _project_from_context(context):
     # Blender 禁止在 Panel.draw()/poll() 中写 Scene ID。绘制只解析明确上下文或回退
     # Scene 记录；选择器回调和用户执行的操作符负责更新记录。投影重建删除活动对象后，
     # project_owner() 仍会回退到同一个已记录项目，避免面板退回初始选择提示。
-    owner = ownership.project_owner(context)
+    owner = ownership.project_owner(context, for_ui=True) if motion_preview.active() else ownership.project_owner(context)
     if owner is None or not ownership.project_initialized(owner.data.hd2pb_project):
         return owner, None
     return owner, owner.data.hd2pb_project
@@ -484,7 +482,6 @@ class HD2PB_PT_sidebar_object(Panel):
             remove_label="删除当前链组连接",
             empty_hint="还没有链组连接；请在物体模式恰好选择两个正式骨链曲线",
         )
-        lists.operator("hd2pb.create_dynamic_colliders_between_chains", icon="META_CAPSULE")
         link_actions = lists.column(align=True)
         link_actions.operator(
             "hd2pb.add_chain_link",
@@ -492,8 +489,7 @@ class HD2PB_PT_sidebar_object(Panel):
             icon="CON_TRACKTO",
         )
         link_actions.operator(
-            "hd2pb.build_link_collisions",
-            text="为活动连接创建或重建链间碰撞体",
+            "hd2pb.create_dynamic_colliders_between_chains",
             icon="META_CAPSULE",
         )
         _draw_collapsible_list(
@@ -595,7 +591,6 @@ class HD2PB_PT_sidebar_object_preview(Panel):
             ("preview_show_limits", "preview_xray_limits"),
             ("preview_show_chains", "preview_xray_chains"),
             ("preview_show_chain_links", "preview_xray_chain_links"),
-            ("preview_show_link_collisions", "preview_xray_link_collisions"),
             ("preview_show_colliders", "preview_xray_colliders"),
         ):
             row = visibility.row(align=True)
@@ -624,7 +619,6 @@ class HD2PB_PT_sidebar_object_preview(Panel):
         layout.prop(project, "preview_collider_color")
         layout.prop(project, "preview_dynamic_collider_color")
         layout.prop(project, "preview_chain_link_color")
-        layout.prop(project, "preview_link_collision_color")
         layout.prop(project, "preview_curve_radius")
         layout.prop(project, "preview_limit_cone_height")
         layout.prop(project, "preview_plane_size")

@@ -18,8 +18,8 @@ def runtime_state_present():
     return bool(_ENUM_CACHE or _ENUM_NUMBERS)
 
 
-def _project(context):
-    owner = ownership.project_owner(context, remember=False)
+def _project(context, *, for_ui=False):
+    owner = ownership.project_owner(context, for_ui=for_ui)
     project = ownership.ensure_authoring_owner(owner)
     return owner, project
 
@@ -32,7 +32,7 @@ def profile_items(_self, context):
     """Keep enum strings alive and bind numeric tokens to project/profile identity."""
     rows = []
     try:
-        owner, project = _project(context)
+        owner, project = _project(context, for_ui=True)
         identity = _identity(owner, project)
         for profile in project.profiles:
             key = (identity, profile.uuid)
@@ -51,7 +51,7 @@ def profile_items(_self, context):
 def selection_get(self):
     rows = profile_items(self, bpy.context)
     try:
-        owner, project = _project(bpy.context)
+        owner, project = _project(bpy.context, for_ui=True)
         selected = self.get('_chain_profile_uuid', '') if self.get('_chain_profile_project', '') == _identity(owner, project) else ''
     except (ownership.HD2PBError, AttributeError, ReferenceError):
         selected = ''
@@ -67,16 +67,16 @@ def selection_set(self, value):
     self['_chain_profile_uuid'] = row[0]
 
 
-def selected_chains(context):
+def selected_chains(context, *, for_ui=False):
     """Resolve only explicit selection, fail closed across project boundaries."""
     if context.mode != 'OBJECT':
         raise ownership.HD2PBError('请在物体模式多选骨链')
-    owner, project = _project(context)
+    owner, project = _project(context, for_ui=for_ui)
     chains = {}
     for obj in tuple(context.selected_objects or ()):
         if not (getattr(obj, 'hd2pb_controller_schema', 0) or getattr(obj, 'hd2pb_preview_schema', 0)):
             continue
-        other_owner, other_project, entity, _parent = ownership.resolve_controller(obj, require_unique=True)
+        other_owner, other_project, entity, _parent = ownership.resolve_controller(obj, for_ui=for_ui)
         if other_owner != owner or other_project.project_uuid != project.project_uuid:
             raise ownership.HD2PBError('选区含其他物理项目的实体；整批未修改')
         if obj.hd2pb_entity_type == properties.ENTITY_CHAIN:
@@ -120,7 +120,7 @@ def draw_panel(layout, context):
     row = box.row()
     row.operator_context = 'EXEC_DEFAULT'
     try:
-        _owner, project, chains = selected_chains(context)
+        _owner, project, chains = selected_chains(context, for_ui=True)
         selected = state.chain_profile
         enabled = any(profile.uuid == selected for profile in project.profiles)
         count = len(chains)

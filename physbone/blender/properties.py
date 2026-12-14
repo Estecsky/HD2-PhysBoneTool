@@ -109,7 +109,7 @@ ENTITY_TYPE_ITEMS = (
     (ENTITY_NODE, "链节点", "绑定到骨骼、可在属性栏编辑的模拟节点"),
     (ENTITY_COLLIDER, "碰撞体", "绑定到 Unit 根或骨骼的球、胶囊或平面碰撞体"),
     (ENTITY_CHAIN_LINK, "链组连接", "让两个物理骨链组共享平均物理偏移的组级连接"),
-    (ENTITY_LINK_COLLISION, "链间碰撞体", "主链组连接下同序模拟节点之间的动态胶囊碰撞体"),
+    (ENTITY_LINK_COLLISION, "旧版胶囊标记", "仅用于识别旧工程的控制器"),
 )
 
 PREVIEW_KIND_ITEMS = (
@@ -120,7 +120,7 @@ PREVIEW_KIND_ITEMS = (
     (PREVIEW_NODE_LIMIT_AXIS, "角限旋转轴", "可选的角限轴 Empty；位置与缩放锁定，仅用于旋转预览范围"),
     (PREVIEW_COLLIDER_SHAPE, "碰撞体形状", "Sphere、Capsule 或 Plane 的彩色实体预览"),
     (PREVIEW_CHAIN_LINK, "链组连接曲线", "显示两个骨链组首个模拟节点之间的主连接"),
-    (PREVIEW_LINK_COLLISION, "链间碰撞胶囊", "显示主连接下同序模拟节点之间的动态胶囊"),
+    (PREVIEW_LINK_COLLISION, "旧版胶囊标记", "保留旧枚举序号，避免已有端点和链段错位"),
     (PREVIEW_COLLIDER_ENDPOINT, "碰撞体端点名称", "胶囊端点的吸附骨骼名称 Empty；不参与导出"),
     (PREVIEW_SEGMENT_CAPSULE, "链段胶囊", "由选中骨段两端节点半径构成的碰撞轮廓"),
 )
@@ -380,10 +380,6 @@ def _update_collider_radius(item, _context):
 
 def _update_chain_link(item, _context):
     _queue_preview_update(item, ENTITY_CHAIN_LINK, "GEOMETRY")
-
-
-def _update_link_collision(item, _context):
-    _queue_preview_update(item, ENTITY_LINK_COLLISION, "GEOMETRY")
 
 
 class HD2PB_Profile(PropertyGroup):
@@ -802,47 +798,24 @@ class HD2PB_Collider(PropertyGroup):
     )
 
 
-class HD2PB_LinkCollision(PropertyGroup):
-    """主链组连接下同序模拟节点之间的动态胶囊碰撞体。"""
+class HD2PB_LegacyLinkCapsule(PropertyGroup):
+    """Read pre-0.9.12 data until the author explicitly pairs this link."""
 
-    uuid: StringProperty(
-        name="链间碰撞体 UUID",
-        description="链间碰撞体的稳定内部身份；重建完整子表时会重新生成",
-        options={"HIDDEN"},
-    )
+    uuid: StringProperty(name="旧胶囊标识", description="保留旧工程的稳定标识", options={"HIDDEN"})
     local_joint_index: IntProperty(
-        name="链内 Joint 序号",
-        description="canonical 链中的局部 Joint 序号；1 是第一个模拟节点，0 固定驱动永远禁止",
-        min=1,
-        max=63,
-        default=1,
-        options={"HIDDEN"},
+        name="原节点序号", description="从第一个模拟节点开始编号",
+        default=1, min=1, max=63, options={"HIDDEN"},
     )
     group_mask: IntProperty(
-        name="链间碰撞组掩码",
-        default=1,
-        min=1,
-        max=0x7FFFFFFF,
-        description="按位标记此动态胶囊所属碰撞组；不能为 0",
-        update=_update_link_collision,
+        name="原所属组", description="配对时保留旧胶囊的所属组", default=1, min=1, options={"HIDDEN"},
     )
     radius: FloatProperty(
-        name="链间碰撞半径",
-        min=0.000001,
-        max=10.0,
-        default=0.05,
-        precision=5,
-        subtype="DISTANCE",
-        description="两个骨链同序模拟节点之间动态胶囊的半径；运行时端点随当前模拟姿态重建",
-        update=_update_link_collision,
+        name="原半径", description="配对时保留旧胶囊的半径",
+        default=0.05, min=0.000001, max=10.0, options={"HIDDEN"},
     )
     collision_mask: IntProperty(
-        name="链间碰撞掩码",
-        default=0x7FFFFFFF,
-        min=1,
-        max=0x7FFFFFFF,
-        description="按位选择此动态胶囊允许接触的链组；不能为 0",
-        update=_update_link_collision,
+        name="原允许组", description="配对时保留旧胶囊的允许组",
+        default=0x7FFFFFFF, min=1, options={"HIDDEN"},
     )
 
 
@@ -893,9 +866,8 @@ class HD2PB_ChainLink(PropertyGroup):
         description="每个全局求解轮次允许施加到组级偏移差的最大模型空间长度",
     )
     collisions: CollectionProperty(
-        name="链间碰撞体",
-        type=HD2PB_LinkCollision,
-        description="两条等长骨链从 local Joint 1 开始完整生成的动态胶囊子表",
+        name="旧工程胶囊", description="保留旧工程的解算数据，配对后转为独立动态胶囊",
+        type=HD2PB_LegacyLinkCapsule, options={"HIDDEN"},
     )
 
 
@@ -1076,12 +1048,6 @@ class HD2PB_Project(PropertyGroup):
         description="显示两个物理骨链组首个模拟节点之间的主连接曲线",
         update=_update_project_style,
     )
-    preview_show_link_collisions: BoolProperty(
-        name="显示链间碰撞体",
-        default=True,
-        description="显示主链组连接下按 local Joint 序号生成的动态胶囊预览",
-        update=_update_project_style,
-    )
     preview_in_front: BoolProperty(
         name="旧版穿透设置（兼容保留）",
         default=True,
@@ -1093,7 +1059,6 @@ class HD2PB_Project(PropertyGroup):
     preview_xray_limits: BoolProperty(name="角度限制穿透", description="圆锥及参考轴使用原生前置显示；圆锥保留线框，同层物体仍按空间深度显示", default=True, update=_update_project_style)
     preview_xray_chains: BoolProperty(name="骨链曲线穿透", description="骨链曲线使用原生前置显示；不改变骨骼、曲线位置或材质", default=True, update=_update_project_style)
     preview_xray_chain_links: BoolProperty(name="链组连接穿透", description="链组连接使用原生前置显示；不改变链接物理参数", default=True, update=_update_project_style)
-    preview_xray_link_collisions: BoolProperty(name="链间碰撞体穿透", description="链间碰撞预览使用原生前置显示；不改变接触求解", default=True, update=_update_project_style)
     preview_xray_colliders: BoolProperty(name="碰撞体穿透", description="普通碰撞体及胶囊端点使用原生前置显示；默认关闭，由模型正常遮挡", default=False, update=_update_project_style)
     new_chain_auto_tail: BoolProperty(
         name="新建链自动补尾骨",
@@ -1106,7 +1071,7 @@ class HD2PB_Project(PropertyGroup):
         options={"HIDDEN"},
         description=(
             "历史兼容总开关。新界面使用“显示节点名称”和“显示碰撞体名称”两个独立开关；"
-            "骨链、链组连接、链间碰撞和角限辅助体永不显示名称"
+            "骨链、链组连接和角限辅助体永不显示名称"
         ),
         update=_update_project_style,
     )
@@ -1197,16 +1162,6 @@ class HD2PB_Project(PropertyGroup):
         description="ChainLink 主曲线的视口材质颜色；只影响制作显示",
         update=_update_project_style,
     )
-    preview_link_collision_color: FloatVectorProperty(
-        name="链间碰撞体颜色",
-        size=4,
-        default=(0.95, 0.16, 0.08, 0.62),
-        min=0.0,
-        max=1.0,
-        subtype="COLOR",
-        description="LinkCollision 动态胶囊的视口材质颜色；只影响制作显示",
-        update=_update_project_style,
-    )
     preview_curve_radius: FloatProperty(
         name="骨链曲线粗细",
         default=0.008,
@@ -1247,7 +1202,7 @@ class HD2PB_Project(PropertyGroup):
     )
     preview_focus_snapshot: StringProperty(
         name="类别专注前显示快照", default="", options={"HIDDEN"},
-        description="仅保存本项目六类显示与隔离的 JSON 快照，支持撤销及保存重开后的恢复；不进入物理导出",
+        description="仅保存本项目分类显示与隔离的 JSON 快照，支持撤销及保存重开后的恢复；不进入物理导出",
     )
     preview_error_message: StringProperty(
         name="实体预览刷新错误",
@@ -1366,7 +1321,7 @@ CLASSES = (
     HD2PB_Node,
     HD2PB_Chain,
     HD2PB_Collider,
-    HD2PB_LinkCollision,
+    HD2PB_LegacyLinkCapsule,
     HD2PB_ChainLink,
     *pose_driver_properties.CLASSES,
     HD2PB_Project,
@@ -1605,7 +1560,6 @@ __all__ = (
     "HD2PB_Node",
     "HD2PB_Chain",
     "HD2PB_Collider",
-    "HD2PB_LinkCollision",
     "HD2PB_ChainLink",
     "HD2PB_Project",
     "CLASSES",

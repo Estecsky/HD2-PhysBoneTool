@@ -90,7 +90,6 @@ def locate(context, index):
         'CHAIN': properties.PREVIEW_CHAIN_CURVE,
         'COLLIDER': properties.PREVIEW_COLLIDER_SHAPE,
         'CHAIN_LINK': properties.PREVIEW_CHAIN_LINK,
-        'LINK_COLLISION': properties.PREVIEW_LINK_COLLISION,
     }.get(row['entity_type'])
     if preferred is not None:
         visible_entries = [obj for obj in preview.project_preview_objects(owner)

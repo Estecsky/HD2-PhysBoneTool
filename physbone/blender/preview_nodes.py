@@ -27,7 +27,6 @@ _GROUP_NAMES = {
     "COLLIDER_CAPSULE": "HD2PB_GN_ColliderCapsule",
     "COLLIDER_PLANE": "HD2PB_GN_ColliderPlane",
     "LIMIT": "HD2PB_GN_AngleLimit",
-    "LINK_COLLISION": "HD2PB_GN_LinkCollision",
     "SEGMENT": "HD2PB_GN_TaperedSegment",
 }
 
@@ -244,12 +243,6 @@ def _build_capsule_hull(group, *, tapered=False):
     )
 
 
-def _build_link_collision(group):
-    """把两点 Hook Curve 转成单一连续的动态胶囊。"""
-
-    _build_capsule_hull(group)
-
-
 def _build_sphere(group):
     _socket(group, SOCKET_GEOMETRY, "INPUT", "NodeSocketGeometry")
     _socket(group, SOCKET_GEOMETRY, "OUTPUT", "NodeSocketGeometry")
@@ -376,7 +369,6 @@ def _builder_for(kind):
         "COLLIDER_CAPSULE": _build_capsule,
         "COLLIDER_PLANE": _build_plane,
         "LIMIT": _build_limit,
-        "LINK_COLLISION": _build_link_collision,
         "SEGMENT": lambda group: _build_capsule_hull(group, tapered=True),
     }[kind]
 

@@ -122,7 +122,6 @@ def active_owner(context):
                 properties.PREVIEW_COLLIDER_SHAPE,
                 properties.PREVIEW_NODE_LIMIT_AXIS,
                 properties.PREVIEW_CHAIN_LINK,
-                properties.PREVIEW_LINK_COLLISION,
             }
         ):
             owner = getattr(obj, "hd2pb_owner_object", None)
@@ -258,7 +257,7 @@ def remember_project_owner(context, owner):
     return owner
 
 
-def _explicit_context_owner(context):
+def _explicit_context_owner(context, *, for_ui=False):
     """解析明确活动对象；损坏的物理骨投影不得回退到旧项目。"""
 
     try:
@@ -287,6 +286,7 @@ def _explicit_context_owner(context):
                 owner, _project, _entity, _parent = resolve_controller(
                     obj,
                     require_unique=True,
+                    for_ui=for_ui,
                 )
             except (HD2PBError, AttributeError, ReferenceError, RuntimeError, TypeError):
                 # 旧版/未来版 canonical 会使严格 controller 解析失败，但只要对象仍以
@@ -328,10 +328,10 @@ def _explicit_context_owner(context):
     return None, "MISSING"
 
 
-def project_owner(context, *, remember=False):
+def project_owner(context, *, remember=False, for_ui=False):
     """项目面板解析器：明确项目优先，普通/空选择回退 Scene 项目记录。"""
 
-    owner, source = _explicit_context_owner(context)
+    owner, source = _explicit_context_owner(context, for_ui=for_ui and not remember)
     if source == "INVALID":
         # 损坏的已标记投影必须 fail closed；保留 Scene 记录，用户改选普通对象后
         # 仍可返回原项目执行检查或修复。
@@ -350,10 +350,10 @@ def project_owner(context, *, remember=False):
     return peek_remembered_project_owner(context)
 
 
-def explicit_export_owner(context):
+def explicit_export_owner(context, *, for_ui=False):
     """严格解析导出所属项目；普通/空选择可只读回退 Scene 项目记录。"""
 
-    owner, source = _explicit_context_owner(context)
+    owner, source = _explicit_context_owner(context, for_ui=for_ui)
     if source == "INVALID":
         raise HD2PBError("当前活动物理骨编辑对象的身份已损坏；请先修复实体预览")
     if source == "VERSIONED_PROJECT":
@@ -454,13 +454,16 @@ def _controller_entries(project):
         yield properties.ENTITY_COLLIDER, collider.uuid, collider, None
     for link in project.chain_links:
         yield properties.ENTITY_CHAIN_LINK, link.uuid, link, None
-        for collision in link.collisions:
-            yield properties.ENTITY_LINK_COLLISION, collision.uuid, collision, link
 
 
 def find_entity(project, entity_type, entity_uuid):
     if entity_type == properties.ENTITY_PROJECT:
         return project if entity_uuid == project.project_uuid else None
+    fields = {properties.ENTITY_CHAIN: "chains", properties.ENTITY_COLLIDER: "colliders",
+              properties.ENTITY_PROFILE: "profiles", properties.ENTITY_CHAIN_LINK: "chain_links"}
+    field = fields.get(entity_type)
+    if field:
+        return next(((row, None) for row in getattr(project, field) if row.uuid == entity_uuid), None)
     for current_type, current_uuid, entity, parent in entity_entries(project):
         if current_type == entity_type and current_uuid == entity_uuid:
             return entity, parent
@@ -524,11 +527,38 @@ def _local_controllers_for_entity(owner, project, entity_type, entity_uuid):
     return matches
 
 
-def resolve_controller(controller, expected_type=None, *, require_unique=True):
+def _controller_matches(owner, project, entity_type, entity_uuid, for_ui):
+    """Share lookups within a motion redraw only. Operations always rescan."""
+    if for_ui:
+        from . import motion_preview
+        session = motion_preview._SESSION
+        root = project.controller_collection
+        if session and session.owner == owner and root:
+            # Cache names only. Recheck identity even if a deleted projection's
+            # name has already been reused between two reads of the panel.
+            key = (root.as_pointer(), len(root.all_objects), project.project_uuid, entity_type, entity_uuid)
+            cache = session.controller_lookups
+            name = cache.get(key)
+            obj = bpy.data.objects.get(name) if name else None
+            if (obj and obj.hd2pb_controller_schema and obj.hd2pb_owner_object == owner
+                    and obj.hd2pb_project_uuid == project.project_uuid
+                    and obj.hd2pb_entity_type == entity_type and obj.hd2pb_entity_uuid == entity_uuid
+                    and root.all_objects.get(name) == obj):
+                return [obj]
+            matches = _local_controllers_for_entity(owner, project, entity_type, entity_uuid)
+            if len(matches) == 1:
+                cache[key] = matches[0].name
+            return matches
+    return _local_controllers_for_entity(owner, project, entity_type, entity_uuid)
+
+
+def resolve_controller(controller, expected_type=None, *, require_unique=True, for_ui=False):
     """解析 Empty controller，或可选择的 Chain/Collider/Link Curve 代理。"""
 
     if controller is None:
         raise HD2PBError("当前对象不是 HD2 物理骨编辑对象")
+    if expected_type is not None and controller.hd2pb_entity_type != expected_type:
+        raise HD2PBError("当前编辑对象类型与此属性面板不匹配")
     proxy = None
     if not getattr(controller, "hd2pb_controller_schema", 0):
         if not getattr(controller, "hd2pb_preview_schema", 0):
@@ -539,7 +569,6 @@ def resolve_controller(controller, expected_type=None, *, require_unique=True):
             properties.PREVIEW_COLLIDER_SHAPE,
             properties.PREVIEW_NODE_LIMIT_AXIS,
             properties.PREVIEW_CHAIN_LINK,
-            properties.PREVIEW_LINK_COLLISION,
         }:
             raise HD2PBError("当前辅助预览不可作为属性编辑入口")
         proxy = controller
@@ -549,11 +578,12 @@ def resolve_controller(controller, expected_type=None, *, require_unique=True):
         project = ensure_authoring_owner(owner)
         if proxy.hd2pb_project_uuid != project.project_uuid:
             raise HD2PBError("可选择预览的项目 UUID 与所属 Armature 不一致")
-        matches = _local_controllers_for_entity(
+        matches = _controller_matches(
             owner,
             project,
             proxy.hd2pb_entity_type,
             proxy.hd2pb_entity_uuid,
+            for_ui,
         )
         if len(matches) != 1:
             raise HD2PBError(
@@ -577,8 +607,6 @@ def resolve_controller(controller, expected_type=None, *, require_unique=True):
         or proxy.hd2pb_entity_uuid != controller.hd2pb_entity_uuid
     ):
         raise HD2PBError("可选择 Curve 与内部 controller 的实体身份不一致")
-    if expected_type is not None and entity_type != expected_type:
-        raise HD2PBError("当前编辑对象类型与此属性面板不匹配")
     result = find_entity(project, entity_type, controller.hd2pb_entity_uuid)
     if result is None:
         raise HD2PBError("编辑对象引用的 canonical 实体已不存在；请重建编辑对象")
@@ -586,12 +614,13 @@ def resolve_controller(controller, expected_type=None, *, require_unique=True):
         entity, parent = project, None
     else:
         entity, parent = result
-    if require_unique:
-        matches = _local_controllers_for_entity(
+    if require_unique and proxy is None:
+        matches = _controller_matches(
             owner,
             project,
             entity_type,
             controller.hd2pb_entity_uuid,
+            for_ui,
         )
         if len(matches) != 1:
             raise HD2PBError(
@@ -993,10 +1022,6 @@ def controller_issues(owner):
         if link_collection is None:
             continue
         expected_collections[(properties.ENTITY_CHAIN_LINK, link.uuid)] = link_collection
-        for collision in link.collisions:
-            expected_collections[
-                (properties.ENTITY_LINK_COLLISION, collision.uuid)
-            ] = link_collection
 
     controller_uuids = set()
     for controller in project_controllers(owner, project.project_uuid):
@@ -1013,6 +1038,9 @@ def controller_issues(owner):
                 f"编辑对象“{controller.name}”的版本为 {controller.hd2pb_controller_schema}，"
                 "请重建编辑对象"
             )
+        # Old controllers are collected by the next projection rebuild.
+        if controller.hd2pb_entity_type == properties.ENTITY_LINK_COLLISION:
+            continue
         key = (controller.hd2pb_entity_type, controller.hd2pb_entity_uuid)
         if key not in expected:
             issues.append(f"编辑对象“{controller.name}”引用了不存在的 canonical 实体")
@@ -1056,7 +1084,6 @@ def controller_issues(owner):
             properties.ENTITY_CHAIN,
             properties.ENTITY_COLLIDER,
             properties.ENTITY_CHAIN_LINK,
-            properties.ENTITY_LINK_COLLISION,
         } and not controller.hide_select:
             issues.append(
                 f"内部编辑对象“{controller.name}”不应可选；请选择对应的 Curve 实体"

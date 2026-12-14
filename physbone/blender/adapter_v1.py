@@ -324,15 +324,8 @@ def project_document_from_object(owner):
     return document
 
 
-def clothing_pose_document(owner, *, extended_only=False):
-    """Read-only author bridge, never appends data to the legacy HD2PHY1."""
-    import math
-    from . import pose_drivers
+def validate_pose_basis(owner):
     from ..core.pose_driver import PoseDriverError
-    extended = pose_drivers.extended_targets(owner)
-    if extended_only and not extended:
-        return None
-    pose_drivers.validate(owner, extended=extended)
     # Armature-space channels cannot silently consume reflected/sheared or
     # non-uniform object transforms under the v1 contract.
     basis = owner.matrix_world.to_3x3()
@@ -343,6 +336,17 @@ def clothing_pose_document(owner, *, extended_only=False):
             or any(abs(basis.col[i].dot(basis.col[j])) > 1.e-5*lengths[i]*lengths[j]
                    for i in range(3) for j in range(i))):
         raise PoseDriverError('衣物驱动导出不支持镜像、剪切或非均匀骨架对象缩放')
+
+
+def clothing_pose_document(owner, *, extended_only=False):
+    """Read-only author bridge, never appends data to the legacy HD2PHY1."""
+    from . import pose_drivers
+    from ..core.pose_driver import PoseDriverError
+    extended = pose_drivers.extended_targets(owner)
+    if extended_only and not extended:
+        return None
+    pose_drivers.validate(owner, extended=extended)
+    validate_pose_basis(owner)
     project = owner.data.hd2pb_project
     if len(project.pose_drivers) > 64:
         raise PoseDriverError('衣物驱动首版最多支持64条规则（包含停用项）')

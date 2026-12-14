@@ -116,15 +116,17 @@ def snapshot(owner):
 
 
 def _relative(owner, matrices, source, reference):
-    if source not in matrices:
+    if matrices is not None and source not in matrices:
         raise PoseDriverError(f'源骨不存在：{source or "（未指定）"}')
-    parent = owner.data.bones[source].parent
+    bone = owner.data.bones[source]
+    parent = bone.parent
     reference = reference or (parent.name if parent else '')
-    if reference and reference not in matrices:
+    if matrices is not None and reference and reference not in matrices:
         raise PoseDriverError(f'参考骨不存在：{reference}')
-    value = matrices[source]
+    value = bone.matrix_local if matrices is None else matrices[source]
     if reference:
-        value = matrices[reference].inverted() @ value
+        frame = owner.data.bones[reference].matrix_local if matrices is None else matrices[reference]
+        value = frame.inverted() @ value
     return value.to_quaternion().normalized()
 
 
@@ -155,11 +157,10 @@ def input_vectors(owner, rule, matrices, *, manual=True):
     """Calibrated local XYZ Euler channels, not three cross-coupled twist angles."""
     if rule.calibrated and rule.calibration_binding != binding(rule):
         raise PoseDriverError(f'{rule.name}：骨绑定已改变，请恢复 Rest 中立或重新记录中立')
-    rest = {bone.name: bone.matrix_local for bone in owner.data.bones}
 
     def read(source, neutral):
         current = _relative(owner, matrices, source, rule.reference_bone)
-        zero = Quaternion(neutral) if rule.calibrated else _relative(owner, rest, source, rule.reference_bone)
+        zero = Quaternion(neutral) if rule.calibrated else _relative(owner, None, source, rule.reference_bone)
         if zero.magnitude < 1.e-8:
             raise PoseDriverError('中立旋转无效，请重新校准')
         return tuple(math.degrees(v) for v in (zero.normalized().inverted() @ current).to_euler('XYZ'))

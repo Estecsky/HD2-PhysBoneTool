@@ -303,7 +303,7 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
         data = obj.data
         # Removed enum entries have no RNA identifier. Their tagged Curve retains it.
         if obj in retired:
-            kind = entity_type = preview.RETIRED_PREVIEW_KIND
+            kind = entity_type = data.get(preview.DATA_KIND_KEY)
         else:
             kind, entity_type = obj.hd2pb_preview_kind, obj.hd2pb_entity_type
         is_limit_axis = kind == properties.PREVIEW_NODE_LIMIT_AXIS
@@ -384,10 +384,9 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
                     properties.ENTITY_NODE,
                     properties.ENTITY_COLLIDER,
                     properties.ENTITY_CHAIN_LINK,
-                    properties.ENTITY_LINK_COLLISION,
                 }
                 retired_curve = (
-                    kind == entity_type == preview.RETIRED_PREVIEW_KIND
+                    kind == entity_type and kind in preview.RETIRED_PREVIEW_KINDS
                     and isinstance(data, bpy.types.Curve)
                 )
                 if (
@@ -426,7 +425,7 @@ def _projection_cleanup_plan(owner, project_uuid, *, context_scene=None):
                 or material.get(preview.DATA_ENTITY_TYPE_KEY) != properties.ENTITY_PROJECT
                 or material.get(preview.DATA_ENTITY_KEY) != project_uuid
                 or (material.get(preview.DATA_KIND_KEY) not in preview._KIND_LABELS
-                    and material.get(preview.DATA_KIND_KEY) != preview.RETIRED_PREVIEW_KIND)
+                    and material.get(preview.DATA_KIND_KEY) not in preview.RETIRED_PREVIEW_KINDS)
                 or material.get(preview.DATA_CHAIN_KEY, "") != ""
                 or not preview.material_variant_is_valid(
                     material.get(preview.DATA_KIND_KEY),
@@ -819,29 +818,6 @@ def _build_staged_projection(owner, project):
                 link,
                 preview_stage,
             )
-            for collision in link.collisions:
-                collision_label = preview.link_collision_label(project, link, collision)
-                collision_controller = _new_controller(
-                    link_collection,
-                    owner,
-                    project_uuid,
-                    properties.ENTITY_LINK_COLLISION,
-                    collision.uuid,
-                    collision_label,
-                    display_type="PLAIN_AXES",
-                    display_size=0.001,
-                )
-                collision_controller.hide_select = True
-                created.append(collision_controller)
-                preview.stage_link_collision_preview(
-                    link_collection,
-                    collision_controller,
-                    owner,
-                    project,
-                    link,
-                    collision,
-                    preview_stage,
-                )
     except Exception:
         _discard_staged_projection(created, collections, preview_stage)
         raise
@@ -919,7 +895,6 @@ def rebuild_project_controllers(owner, *, context_scene=None, initially_hidden=N
         "nodes": sum(len(chain.nodes) for chain in project.chains),
         "colliders": len(project.colliders),
         "chain_links": len(project.chain_links),
-        "link_collisions": sum(len(link.collisions) for link in project.chain_links),
         "cleanup_errors": tuple(cleanup_errors),
     }
 
@@ -1352,7 +1327,6 @@ def select_entity_controller(context, owner, entity_type, entity_uuid, *, limit_
         properties.ENTITY_CHAIN: properties.PREVIEW_CHAIN_CURVE,
         properties.ENTITY_COLLIDER: properties.PREVIEW_COLLIDER_SHAPE,
         properties.ENTITY_CHAIN_LINK: properties.PREVIEW_CHAIN_LINK,
-        properties.ENTITY_LINK_COLLISION: properties.PREVIEW_LINK_COLLISION,
     }.get(entity_type)
     if limit_axis:
         if entity_type != properties.ENTITY_NODE:

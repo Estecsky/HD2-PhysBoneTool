@@ -1,4 +1,5 @@
 -- HD2-Addon: mods/lc/ias_patch_physics
+local function createAddon()
 local E=rawget(_G,'stingray') or _G
 local U,W=E.Unit,E.World
 local Solver=(function()
@@ -131,61 +132,199 @@ end
 local function shift(state,offset,weight)
     for i=1,3 do state[i]=state[i]+offset[i]*weight end
 end
-local function averageDisplacement(states,joints,poses)
-    local result={0,0,0}
-    for i=2,#states do shift(result,sub(states[i],poses[joints[i][1][1]]),1) end
-    return scale(result,1/(#states-1))
-end
--- One strip edge, in author order. The endpoints can also be contact particles.
-local function fitStripEdge(a,b,restA,restB,moveA,moveB,band,strength,limit)
-    local dx,dy,dz=b[1]-a[1],b[2]-a[2],b[3]-a[3]
-    local rx,ry,rz=restB[1]-restA[1],restB[2]-restA[2],restB[3]-restA[3]
-    local d=sqrt(dx*dx+dy*dy+dz*dz)
-    local r=sqrt(rx*rx+ry*ry+rz*rz)
-    local correction=clamp((d-clamp(d,r*(1-.8*band),r*(1+.8*band)))*strength,-limit,limit)
-    if correction~=0 then
-        local inv
-        if d>1e-7 then
-            inv=1/d
-        elseif r>1e-7 then
-            dx,dy,dz=rx,ry,rz
-            inv=1/r
+-- Bind once per instance. Neither link definitions nor shared bone rows own
+-- writable solver state. Keep the original horizontal / diagonal edge order.
+local function bindLinks(p)
+    local chains=p.authoredChains or p.chains
+    local links,frames,seen={},{},{}
+    p.links,p.stripRows=links,frames
+    for index,link in ipairs(p.def.links) do
+        local a,b=chains[link[1]],chains[link[2]]
+        local ja,jb=p.def.chains[link[1]].j,p.def.chains[link[2]].j
+        local row={source=link,a=a,b=b,strength=link[3],limit=link[4]}
+        links[index]=row
+        row.segmentVisits=(p.def.chains[link[1]].segment_count or 0)>0 or (p.def.chains[link[2]].segment_count or 0)>0
+        if link[5] then
+            local edges={}
+            row.edges=edges
+            local function edge(i,j,band)
+                edges[#edges+1]={a[i],b[j],ja[i][1][1],jb[j][1][1],
+                    1-.8*band,1+.8*band,i>1,j>1}
+            end
+            for i=2,#a do
+                edge(i,i,.05)
+                edge(i-1,i,.08)
+                edge(i,i-1,.08)
+            end
+            for side=1,2 do
+                local ci,peer=link[side],link[3-side]
+                if not seen[ci] then
+                    seen[ci]=true
+                    local ch=p.def.chains[ci]
+                    local other=p.def.chains[peer].j
+                    for i=ch.root_swing and 1 or 2,#ch.j do
+                        local j=i<#ch.j and i+1 or i-1
+                        frames[#frames+1]={chains[ci][i],chains[ci][j],chains[peer][i],chains[peer][j],
+                            ch.j[i][1][1],ch.j[j][1][1],other[i][1][1],other[j][1][1]}
+                    end
+                end
+            end
         else
-            dx,dy,dz,inv=1,0,0,1
+            row.ja,row.jb,row.offset=ja,jb,{}
         end
-        local amount=moveA and moveB and correction/2 or correction
-        dx,dy,dz=dx*inv*amount,dy*inv*amount,dz*inv*amount
-        if moveA then a[1],a[2],a[3]=a[1]+dx,a[2]+dy,a[3]+dz end
-        if moveB then b[1],b[2],b[3]=b[1]-dx,b[2]-dy,b[3]-dz end
     end
-    -- The contact solver counts visits even for an edge already within its band.
-    if moveA and a.revision then a.revision=a.revision+1 end
-    if moveB and b.revision then b.revision=b.revision+1 end
-    return math.abs(correction)
 end
 
-local function linkProjection(p,link,poses)
-    local a,b=p.chains[link[1]],p.chains[link[2]]
-    local ja,jb=p.def.chains[link[1]].j,p.def.chains[link[2]].j
-    if not link[5] then
-        local correction=sub(averageDisplacement(b,jb,poses),averageDisplacement(a,ja,poses))
-        local length=norm(correction)
+-- Rest distances can change under a pose driver. Resolve them once per pose.
+-- A display sample may reuse its fixed counterpart only for identical deltas.
+local function prepareLinks(p,poses,fixed)
+    if not p.links then bindLinks(p) end
+    local shared=fixed and fixed.links
+    for i=1,#p.links do
+        local link=p.links[i]
+        local edges=link.edges
+        if edges then
+            local previous=shared and shared[i].edges
+            for n=1,#edges do
+                local edge=edges[n]
+                local a,b=poses[edge[3]],poses[edge[4]]
+                local x,y,z=b[1]-a[1],b[2]-a[2],b[3]-a[3]
+                local prior=previous and previous[n] or edge
+                local r
+                if prior.rx==x and prior.ry==y and prior.rz==z then
+                    r=prior.length
+                else
+                    r=sqrt(x*x+y*y+z*z)
+                end
+                edge.rx,edge.ry,edge.rz=x,y,z
+                if edge.length~=r then
+                    edge.length=r
+                    edge[9],edge[10]=r*edge[5],r*edge[6]
+                end
+            end
+        end
+    end
+end
+
+local function averageDisplacement(states,joints,poses)
+    local x,y,z=0,0,0
+    for i=2,#states do
+        local v,r=states[i],poses[joints[i][1][1]]
+        x,y,z=x+(v[1]-r[1]),y+(v[2]-r[2]),z+(v[3]-r[3])
+    end
+    local inv=1/(#states-1)
+    return x*inv,y*inv,z*inv
+end
+
+local function linkProjection(link,poses,gain)
+    local a,b=link.a,link.b
+    local edges=link.edges
+    local strength,limit=gain or link.strength,link.limit
+    if not edges then
+        local bx,by,bz=averageDisplacement(b,link.jb,poses)
+        local ax,ay,az=averageDisplacement(a,link.ja,poses)
+        local x,y,z=bx-ax,by-ay,bz-az
+        local length=sqrt(x*x+y*y+z*z)
         if length<1e-8 then return 0 end
-        correction=scale(correction,min(link[3],link[4]/length))
+        local gain=min(strength,limit/length)
+        x,y,z=x*gain,y*gain,z*gain
+        local offset=link.offset
+        offset[1],offset[2],offset[3]=x,y,z
         local count=#a+#b-2
-        for i=2,#a do shift(a[i],correction,(#b-1)/count) end
-        for i=2,#b do shift(b[i],correction,-(#a-1)/count) end
-        return norm(correction)
+        for i=2,#a do shift(a[i],offset,(#b-1)/count) end
+        for i=2,#b do shift(b[i],offset,-(#a-1)/count) end
+        return sqrt(x*x+y*y+z*z)
     end
     local residual=0
-    local function edge(i,j,band)
-        local change=fitStripEdge(a[i],b[j],poses[ja[i][1][1]],poses[jb[j][1][1]],
-            i>1,j>1,band,link[3],link[4])
-        residual=max(residual,change)
+    local segmentVisits=link.segmentVisits
+    for i=1,#edges do
+        local edge=edges[i]
+        local left,right=edge[1],edge[2]
+        local dx,dy,dz=right[1]-left[1],right[2]-left[2],right[3]-left[3]
+        local d=sqrt(dx*dx+dy*dy+dz*dz)
+        local lo,hi=edge[9],edge[10]
+        if d<lo or d>hi or limit<0 then
+            local correction=(d-(d<lo and lo or hi))*strength
+            if correction>limit then correction=limit end
+            if correction< -limit then correction=-limit end
+            local inv
+            if d>1e-7 then
+                inv=1/d
+            elseif edge.length>1e-7 then
+                dx,dy,dz=edge.rx,edge.ry,edge.rz
+                inv=1/edge.length
+            else
+                dx,dy,dz,inv=1,0,0,1
+            end
+            local moveA,moveB=edge[7],edge[8]
+            local amount=moveA and moveB and correction/2 or correction
+            dx,dy,dz=dx*inv*amount,dy*inv*amount,dz*inv*amount
+            if moveA then
+                left[1],left[2],left[3]=left[1]+dx,left[2]+dy,left[3]+dz
+                if left.revision then left.revision=left.revision+1 end
+            end
+            if moveB then
+                right[1],right[2],right[3]=right[1]-dx,right[2]-dy,right[3]-dz
+                if right.revision then right.revision=right.revision+1 end
+            end
+            if correction<0 then correction=-correction end
+            if correction>residual then residual=correction end
+        elseif segmentVisits then
+            -- Retire swept edge witnesses at the original visit boundary.
+            if edge[7] and left.revision then left.revision=left.revision+1 end
+            if edge[8] and right.revision then right.revision=right.revision+1 end
+        end
     end
-    for i=2,#a do edge(i,i,.05);edge(i-1,i,.08);edge(i,i-1,.08) end
     return residual
 end
+
+-- Unit tangent and width axes without temporary vector tables.
+local function axis(x,y,z,fx,fy,fz)
+    local length=sqrt(x*x+y*y+z*z)
+    if length>1e-7 then
+        local inv=1/length
+        return x*inv,y*inv,z*inv
+    end
+    return fx,fy,fz
+end
+
+local function stripAxes(a,b,c,d,fx,fy,fz)
+    local x,y,z=axis(b[1]-a[1],b[2]-a[2],b[3]-a[3],fx,fy,fz)
+    local u=(c[1]-a[1])+(d[1]-b[1])
+    local v=(c[2]-a[2])+(d[2]-b[2])
+    local w=(c[3]-a[3])+(d[3]-b[3])
+    local projection=u*x+v*y+w*z
+    return x,y,z,axis(u-x*projection,v-y*projection,w-z*projection)
+end
+
+local function stripFrames(p,poses,over,publish)
+    local rows=p.stripRows
+    if not rows then return end
+    local q=p.stripRotation
+    if not q then q={0,0,0};p.stripRotation=q end
+    for n=1,#rows do
+        local row=rows[n]
+        local src=poses[row[5]]
+        local rx,ry,rz,ux,uy,uz=stripAxes(src,poses[row[6]],poses[row[7]],poses[row[8]],0,1,0)
+        local sx,sy,sz,vx,vy,vz=stripAxes(row[1],row[2],row[3],row[4],rx,ry,rz)
+        if publish then
+            if not (ux and vx) then return false end
+            local out,point=over[row[5]],row[1]
+            out[1],out[2],out[3]=point[1],point[2],point[3]
+        end
+        if ux and vx then
+            q[4],q[5],q[6],q[7]=swing(rx,ry,rz,sx,sy,sz)
+            local x,y,z=rotate(q,ux,uy,uz)
+            local twist=sx*(y*vz-z*vy)+sy*(z*vx-x*vz)+sz*(x*vy-y*vx)
+            local half=.5*math.atan2(twist,x*vx+y*vy+z*vz)
+            local sine=math.sin(half)
+            multiply(q,sx*sine,sy*sine,sz*sine,math.cos(half),q)
+            multiply(over[row[5]],q[4],q[5],q[6],q[7],src)
+        end
+    end
+    return true
+end
+
 local function capsuleContacts(p,a,b,radius,ownerA,ownerB,hits)
     local residual=0
     for _,node in ipairs(hits) do
@@ -211,11 +350,13 @@ local function capsuleContacts(p,a,b,radius,ownerA,ownerB,hits)
 end
 local function projectGroups(p,poses,over)
     local residual=0
-    for _,link in ipairs(p.def.links or {}) do
-        residual=max(residual,linkProjection(p,link,poses))
-        for _,cap in ipairs(link[6]) do
-            local a,b=p.chains[link[1]][cap[1]],p.chains[link[2]][cap[1]]
-            residual=max(residual,capsuleContacts(p,a,b,cap[2],a,b,cap[3]))
+    if p.links then
+        for _,row in ipairs(p.links) do
+            residual=max(residual,linkProjection(row,poses))
+            for _,cap in ipairs(row.source[6]) do
+                local a,b=row.a[cap[1]],row.b[cap[1]]
+                residual=max(residual,capsuleContacts(p,a,b,cap[2],a,b,cap[3]))
+            end
         end
     end
     for _,entry in ipairs(p.def.dynamic or {}) do
@@ -228,40 +369,6 @@ local function projectGroups(p,poses,over)
     end
     return residual
 end
-local function stripFrames(p,poses,over)
-    local done={}
-    for _,link in ipairs(p.def.links or {}) do
-        if link[5] then
-            for side=1,2 do
-                local ci,peer=link[side],link[3-side]
-                if not done[ci] then
-                    done[ci]=true
-                    local ch=p.def.chains[ci]
-                    local a,b=p.chains[ci],p.chains[peer]
-                    local function rest(chain,index) return poses[p.def.chains[chain].j[index][1][1]] end
-                    for i=ch.root_swing and 1 or 2,#a do
-                        local j=i<#a and i+1 or i-1
-                        local src=rest(ci,i)
-                        local ry=unit(sub(rest(ci,j),src),{0,1,0})
-                        local sy=unit(sub(a[j],a[i]),ry)
-                        local rw=add(sub(rest(peer,i),src),sub(rest(peer,j),rest(ci,j)))
-                        local sw=add(sub(b[i],a[i]),sub(b[j],a[j]))
-                        local rx,sx=unit(planar(rw,ry)),unit(planar(sw,sy))
-                        if rx and sx then
-                            local q={0,0,0,swing(ry[1],ry[2],ry[3],sy[1],sy[2],sy[3])}
-                            local x={rotate(q,unpack(rx))}
-                            local half=.5*math.atan2(dot(sy,cross(x,sx)),dot(x,sx))
-                            local twist=scale(sy,math.sin(half))
-                            multiply(q,twist[1],twist[2],twist[3],math.cos(half),q)
-                            multiply(over[ch.j[i][1][1]],q[4],q[5],q[6],q[7],src)
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
-
 local function constrain(x,y,z,px,py,pz,dx,dy,dz,length,j,axis)
     local a,b,c=direction(x-px,y-py,z-pz,dx,dy,dz)
     if axis then
@@ -457,6 +564,7 @@ function M.step(obj,poses,reset,bucket,intermediate)
                 integrate(ch,p.chains[n],p.cols,poses,obj.overrides,reset)
             end
         end
+        if p.def.links then prepareLinks(p,poses) end
         if p.def.links or p.def.dynamic then
             for pass=1,16 do
                 local residual=projectGroups(p,poses,obj.overrides)
@@ -655,7 +763,7 @@ local function profileFor(id)
     if (retryAt[id] or -1)>clock then return end
     retryAt[id]=clock+3
     local path=profilePrefix..id
-    if not E.Application.can_get or not E.Application.can_get("lua",path) then return end
+    if not (IAS_HAS_LUA and IAS_HAS_LUA(path)) and not (E.Application.can_get and E.Application.can_get("lua",path)) then return end
     local ok,resource=pcall(require,path)
     if not ok then report(id,resource);return end
     if rejected[id]~=nil and rawequal(rejected[id],resource) then return end
@@ -1261,17 +1369,27 @@ local function restore(s)
     end
     W.update_unit(s.w,s.u)
 end
-local function update(_,dt)
+local function update(_,dt,frameWorlds)
     if type(dt)~='number' or dt<=0 or dt~=dt then return end
     clock=clock+dt;scanTime=scanTime+dt
-    local live={}
-    for _,w in pairs(E.Application.worlds()) do
-        live[w]=true
-        if scanTime>=.3 and (#bus.lifeScan.members==0) then
+    local discoveryDue=scanTime>=.3
+    if not next(instances) and not next(bus.physicsUnits) then
+        if not discoveryDue then return end
+        if #bus.lifeScan.members>0 and not next(bus.legacyTargets) then
+            scanTime=0
+            return
+        end
+    end
+    local live=frameWorlds
+    if not live then
+        live={};for _,w in pairs(E.Application.worlds()) do live[w]=true end
+    end
+    for w in pairs(live) do
+        if discoveryDue and (#bus.lifeScan.members==0) then
             for _,u in pairs(W.units(w)) do
                 if not instances[u] and U.alive(u) then local id=hex(u);local def=profileFor(id);if def then bind(w,u,id,def) end end
             end
-        elseif scanTime>=.3 then
+        elseif discoveryDue then
             -- Older appearance packages do not announce children. Query just their resource IDs.
             for id in pairs(bus.legacyTargets) do
                 local def=profileFor(id)
@@ -1283,20 +1401,27 @@ local function update(_,dt)
             end
         end
     end
-    if scanTime>=.3 then scanTime=0 end
+    if discoveryDue then scanTime=0 end
     for u,record in pairs(bus.physicsUnits) do
-        if not live[record.world] or not U.alive(u) or hex(u)~=record.id then
+        if not live[record.world] or (not instances[u] and not U.alive(u)) then
             bus.physicsUnits[u]=nil
         elseif not instances[u] and (not record.retry or clock>=record.retry) then
-            record.retry=clock+3
-            local def=profileFor(record.id)
-            if def then bind(record.world,u,record.id,def) end
+            if U.alive(u) and hex(u)==record.id then
+                record.retry=clock+3
+                local def=profileFor(record.id)
+                if def then bind(record.world,u,record.id,def) end
+            else
+                bus.physicsUnits[u]=nil
+            end
         end
     end
     local scopes={}
     for u,s in pairs(instances) do
-        if not live[s.w] or not U.alive(u) or hex(u)~=s.id then instances[u]=nil
-        elseif not s.failed then
+        if not live[s.w] or not U.alive(u) or hex(u)~=s.id then
+            instances[u]=nil
+            local record=bus.physicsUnits[u]
+            if record and record.world==s.w and record.id==s.id then bus.physicsUnits[u]=nil end
+        elseif not s.retryAt or clock>=s.retryAt then
             local rec=bus.physicsUnits[u]
             local scope
             if rec and rec.actor and s.def.shareable then
@@ -1304,7 +1429,7 @@ local function update(_,dt)
                 scope=world[rec.actor] or {};world[rec.actor]=scope
             end
             local ok,e=pcall(s.step,s,dt,scope)
-            if not ok then s.failed=true;pcall(restore,s);report(s.id,e) end
+            if not ok then s.retryAt=clock+3;s.previous=nil;pcall(restore,s);report(s.id,e) end
         end
     end
 end
@@ -1313,15 +1438,44 @@ local function stop()
     for _,s in pairs(instances) do if live[s.w] then restore(s) end end
     instances={};scanTime=1;external={};retryAt={};warned={};rejected={};clock=0
 end
-local panel
+local panel,compatClock,panelDelay
 local function panelError(ctx,reason)
     if panel then pcall(panel.close) end
     if ctx and ctx.log then ctx.log("[IAS F4] "..tostring(reason)) end
 end
-return {name="IAS 物理与幻化",version="0.3.7.22",author="lc",
+return {name="IAS 物理与幻化",version="0.3.7.20",author="lc",
  on_enable=function(ctx) local ok,v=pcall(require,"mods/lc/ias_appearance/panel");if ok then panel=v else panelError(ctx,v) end end,
- on_update=function(ctx,dt)
-    if panel then local ok,e=pcall(panel.update);if not ok then panelError(ctx,e);panel=nil end end
-    update(ctx,dt)
+ on_update=function(ctx,dt,frameWorlds)
+    if dt==nil then
+        local now=os.clock()
+        dt=compatClock and math.max(0,now-compatClock) or 0
+        compatClock=now
+        bus.missingHostDelta=true
+    elseif compatClock then
+        compatClock=nil
+        bus.missingHostDelta=nil
+    end
+    if panelDelay then
+        panelDelay=panelDelay-dt
+        if panelDelay<=0 then panelDelay=nil end
+    end
+    if panel and not panelDelay then
+        local ok,e=pcall(panel.update,dt)
+        if not ok then panelError(ctx,e);panelDelay=.5 end
+    end
+    update(ctx,dt,frameWorlds)
  end,
  on_disable=function() if panel then pcall(panel.close);panel=nil end;stop() end}
+
+end
+local descriptor={name="\073\065\083\032\231\137\169\231\144\134\228\184\142\229\185\187\229\140\150",author="\108\099",version="\048\046\051\046\055\046\050\048"}
+local addon
+function descriptor.on_enable(ctx)
+    addon=addon or createAddon()
+    addon.on_enable(ctx)
+    descriptor.on_update=addon.on_update
+    descriptor.on_disable=addon.on_disable
+end
+function descriptor.on_update(...) if addon then return addon.on_update(...) end end
+function descriptor.on_disable(...) if addon then return addon.on_disable(...) end end
+return descriptor

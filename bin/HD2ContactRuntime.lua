@@ -661,61 +661,199 @@ local function shift(state,offset,weight)
     for i=1,3 do state[i]=state[i]+offset[i]*weight end
     if state.revision then state.revision=state.revision+1 end
 end
-local function averageDisplacement(states,joints,poses)
-    local result={0,0,0}
-    for i=2,#states do shift(result,sub(states[i],poses[joints[i][1][1]]),1) end
-    return scale(result,1/(#states-1))
-end
--- One strip edge, in author order. The endpoints can also be contact particles.
-local function fitStripEdge(a,b,restA,restB,moveA,moveB,band,strength,limit)
-    local dx,dy,dz=b[1]-a[1],b[2]-a[2],b[3]-a[3]
-    local rx,ry,rz=restB[1]-restA[1],restB[2]-restA[2],restB[3]-restA[3]
-    local d=sqrt(dx*dx+dy*dy+dz*dz)
-    local r=sqrt(rx*rx+ry*ry+rz*rz)
-    local correction=clamp((d-clamp(d,r*(1-.8*band),r*(1+.8*band)))*strength,-limit,limit)
-    if correction~=0 then
-        local inv
-        if d>1e-7 then
-            inv=1/d
-        elseif r>1e-7 then
-            dx,dy,dz=rx,ry,rz
-            inv=1/r
+-- Bind once per instance. Neither link definitions nor shared bone rows own
+-- writable solver state. Keep the original horizontal / diagonal edge order.
+local function bindLinks(p)
+    local chains=p.authoredChains or p.chains
+    local links,frames,seen={},{},{}
+    p.links,p.stripRows=links,frames
+    for index,link in ipairs(p.def.links) do
+        local a,b=chains[link[1]],chains[link[2]]
+        local ja,jb=p.def.chains[link[1]].j,p.def.chains[link[2]].j
+        local row={source=link,a=a,b=b,strength=link[3],limit=link[4]}
+        links[index]=row
+        row.segmentVisits=(p.def.chains[link[1]].segment_count or 0)>0 or (p.def.chains[link[2]].segment_count or 0)>0
+        if link[5] then
+            local edges={}
+            row.edges=edges
+            local function edge(i,j,band)
+                edges[#edges+1]={a[i],b[j],ja[i][1][1],jb[j][1][1],
+                    1-.8*band,1+.8*band,i>1,j>1}
+            end
+            for i=2,#a do
+                edge(i,i,.05)
+                edge(i-1,i,.08)
+                edge(i,i-1,.08)
+            end
+            for side=1,2 do
+                local ci,peer=link[side],link[3-side]
+                if not seen[ci] then
+                    seen[ci]=true
+                    local ch=p.def.chains[ci]
+                    local other=p.def.chains[peer].j
+                    for i=ch.root_swing and 1 or 2,#ch.j do
+                        local j=i<#ch.j and i+1 or i-1
+                        frames[#frames+1]={chains[ci][i],chains[ci][j],chains[peer][i],chains[peer][j],
+                            ch.j[i][1][1],ch.j[j][1][1],other[i][1][1],other[j][1][1]}
+                    end
+                end
+            end
         else
-            dx,dy,dz,inv=1,0,0,1
+            row.ja,row.jb,row.offset=ja,jb,{}
         end
-        local amount=moveA and moveB and correction/2 or correction
-        dx,dy,dz=dx*inv*amount,dy*inv*amount,dz*inv*amount
-        if moveA then a[1],a[2],a[3]=a[1]+dx,a[2]+dy,a[3]+dz end
-        if moveB then b[1],b[2],b[3]=b[1]-dx,b[2]-dy,b[3]-dz end
     end
-    -- The contact solver counts visits even for an edge already within its band.
-    if moveA and a.revision then a.revision=a.revision+1 end
-    if moveB and b.revision then b.revision=b.revision+1 end
-    return math.abs(correction)
 end
 
-local function linkProjection(p,link,poses)
-    local a,b=p.authoredChains[link[1]],p.authoredChains[link[2]]
-    local ja,jb=p.def.chains[link[1]].j,p.def.chains[link[2]].j
-    if not link[5] then
-        local correction=sub(averageDisplacement(b,jb,poses),averageDisplacement(a,ja,poses))
-        local length=norm(correction)
+-- Rest distances can change under a pose driver. Resolve them once per pose.
+-- A display sample may reuse its fixed counterpart only for identical deltas.
+local function prepareLinks(p,poses,fixed)
+    if not p.links then bindLinks(p) end
+    local shared=fixed and fixed.links
+    for i=1,#p.links do
+        local link=p.links[i]
+        local edges=link.edges
+        if edges then
+            local previous=shared and shared[i].edges
+            for n=1,#edges do
+                local edge=edges[n]
+                local a,b=poses[edge[3]],poses[edge[4]]
+                local x,y,z=b[1]-a[1],b[2]-a[2],b[3]-a[3]
+                local prior=previous and previous[n] or edge
+                local r
+                if prior.rx==x and prior.ry==y and prior.rz==z then
+                    r=prior.length
+                else
+                    r=sqrt(x*x+y*y+z*z)
+                end
+                edge.rx,edge.ry,edge.rz=x,y,z
+                if edge.length~=r then
+                    edge.length=r
+                    edge[9],edge[10]=r*edge[5],r*edge[6]
+                end
+            end
+        end
+    end
+end
+
+local function averageDisplacement(states,joints,poses)
+    local x,y,z=0,0,0
+    for i=2,#states do
+        local v,r=states[i],poses[joints[i][1][1]]
+        x,y,z=x+(v[1]-r[1]),y+(v[2]-r[2]),z+(v[3]-r[3])
+    end
+    local inv=1/(#states-1)
+    return x*inv,y*inv,z*inv
+end
+
+local function linkProjection(link,poses,gain)
+    local a,b=link.a,link.b
+    local edges=link.edges
+    local strength,limit=gain or link.strength,link.limit
+    if not edges then
+        local bx,by,bz=averageDisplacement(b,link.jb,poses)
+        local ax,ay,az=averageDisplacement(a,link.ja,poses)
+        local x,y,z=bx-ax,by-ay,bz-az
+        local length=sqrt(x*x+y*y+z*z)
         if length<1e-8 then return 0 end
-        correction=scale(correction,min(link[3],link[4]/length))
+        local gain=min(strength,limit/length)
+        x,y,z=x*gain,y*gain,z*gain
+        local offset=link.offset
+        offset[1],offset[2],offset[3]=x,y,z
         local count=#a+#b-2
-        for i=2,#a do shift(a[i],correction,(#b-1)/count) end
-        for i=2,#b do shift(b[i],correction,-(#a-1)/count) end
-        return norm(correction)
+        for i=2,#a do shift(a[i],offset,(#b-1)/count) end
+        for i=2,#b do shift(b[i],offset,-(#a-1)/count) end
+        return sqrt(x*x+y*y+z*z)
     end
     local residual=0
-    local function edge(i,j,band)
-        local change=fitStripEdge(a[i],b[j],poses[ja[i][1][1]],poses[jb[j][1][1]],
-            i>1,j>1,band,link[3],link[4])
-        residual=max(residual,change)
+    local segmentVisits=link.segmentVisits
+    for i=1,#edges do
+        local edge=edges[i]
+        local left,right=edge[1],edge[2]
+        local dx,dy,dz=right[1]-left[1],right[2]-left[2],right[3]-left[3]
+        local d=sqrt(dx*dx+dy*dy+dz*dz)
+        local lo,hi=edge[9],edge[10]
+        if d<lo or d>hi or limit<0 then
+            local correction=(d-(d<lo and lo or hi))*strength
+            if correction>limit then correction=limit end
+            if correction< -limit then correction=-limit end
+            local inv
+            if d>1e-7 then
+                inv=1/d
+            elseif edge.length>1e-7 then
+                dx,dy,dz=edge.rx,edge.ry,edge.rz
+                inv=1/edge.length
+            else
+                dx,dy,dz,inv=1,0,0,1
+            end
+            local moveA,moveB=edge[7],edge[8]
+            local amount=moveA and moveB and correction/2 or correction
+            dx,dy,dz=dx*inv*amount,dy*inv*amount,dz*inv*amount
+            if moveA then
+                left[1],left[2],left[3]=left[1]+dx,left[2]+dy,left[3]+dz
+                if left.revision then left.revision=left.revision+1 end
+            end
+            if moveB then
+                right[1],right[2],right[3]=right[1]-dx,right[2]-dy,right[3]-dz
+                if right.revision then right.revision=right.revision+1 end
+            end
+            if correction<0 then correction=-correction end
+            if correction>residual then residual=correction end
+        elseif segmentVisits then
+            -- Retire swept edge witnesses at the original visit boundary.
+            if edge[7] and left.revision then left.revision=left.revision+1 end
+            if edge[8] and right.revision then right.revision=right.revision+1 end
+        end
     end
-    for i=2,#a do edge(i,i,.05);edge(i-1,i,.08);edge(i,i-1,.08) end
     return residual
 end
+
+-- Unit tangent and width axes without temporary vector tables.
+local function axis(x,y,z,fx,fy,fz)
+    local length=sqrt(x*x+y*y+z*z)
+    if length>1e-7 then
+        local inv=1/length
+        return x*inv,y*inv,z*inv
+    end
+    return fx,fy,fz
+end
+
+local function stripAxes(a,b,c,d,fx,fy,fz)
+    local x,y,z=axis(b[1]-a[1],b[2]-a[2],b[3]-a[3],fx,fy,fz)
+    local u=(c[1]-a[1])+(d[1]-b[1])
+    local v=(c[2]-a[2])+(d[2]-b[2])
+    local w=(c[3]-a[3])+(d[3]-b[3])
+    local projection=u*x+v*y+w*z
+    return x,y,z,axis(u-x*projection,v-y*projection,w-z*projection)
+end
+
+local function stripFrames(p,poses,over,publish)
+    local rows=p.stripRows
+    if not rows then return end
+    local q=p.stripRotation
+    if not q then q={0,0,0};p.stripRotation=q end
+    for n=1,#rows do
+        local row=rows[n]
+        local src=poses[row[5]]
+        local rx,ry,rz,ux,uy,uz=stripAxes(src,poses[row[6]],poses[row[7]],poses[row[8]],0,1,0)
+        local sx,sy,sz,vx,vy,vz=stripAxes(row[1],row[2],row[3],row[4],rx,ry,rz)
+        if publish then
+            if not (ux and vx) then return false end
+            local out,point=over[row[5]],row[1]
+            out[1],out[2],out[3]=point[1],point[2],point[3]
+        end
+        if ux and vx then
+            q[4],q[5],q[6],q[7]=swing(rx,ry,rz,sx,sy,sz)
+            local x,y,z=rotate(q,ux,uy,uz)
+            local twist=sx*(y*vz-z*vy)+sy*(z*vx-x*vz)+sz*(x*vy-y*vx)
+            local half=.5*math.atan2(twist,x*vx+y*vy+z*vz)
+            local sine=math.sin(half)
+            multiply(q,sx*sine,sy*sine,sz*sine,math.cos(half),q)
+            multiply(over[row[5]],q[4],q[5],q[6],q[7],src)
+        end
+    end
+    return true
+end
+
 local function capsuleContacts(p,a,b,radius,ownerA,ownerB,hits)
     local residual=0
     for _,node in ipairs(hits) do
@@ -1253,16 +1391,9 @@ local function projectBodyOnly(p,over,sweep)
     return residual
 end
 
-local function projectGroups(p,poses,over,sweep)
+local function projectDynamic(p,over,sweep)
     if p.fastBody then return projectBodyOnly(p,over,sweep) end
     local residual=0
-    for _,link in ipairs(p.def.links or {}) do
-        residual=max(residual,linkProjection(p,link,poses))
-        for _,cap in ipairs(link[6]) do
-            local a,b=p.authoredChains[link[1]][cap[1]],p.authoredChains[link[2]][cap[1]]
-            residual=max(residual,capsuleContacts(p,a,b,cap[2],a,b,cap[3]))
-        end
-    end
     if p.dynamic then
         for _,k in ipairs(p.dynamicWatch) do updateDynamicPoint(p,k) end
     end
@@ -1293,40 +1424,21 @@ local function projectGroups(p,poses,over,sweep)
     end
     return residual
 end
-local function stripFrames(p,poses,over)
-    local done={}
-    for _,link in ipairs(p.def.links or {}) do
-        if link[5] then
-            for side=1,2 do
-                local ci,peer=link[side],link[3-side]
-                if not done[ci] then
-                    done[ci]=true
-                    local ch=p.def.chains[ci]
-                    local a,b=p.authoredChains[ci],p.authoredChains[peer]
-                    local function rest(chain,index) return poses[p.def.chains[chain].j[index][1][1]] end
-                    for i=ch.root_swing and 1 or 2,#a do
-                        local j=i<#a and i+1 or i-1
-                        local src=rest(ci,i)
-                        local ry=unit(sub(rest(ci,j),src),{0,1,0})
-                        local sy=unit(sub(a[j],a[i]),ry)
-                        local rw=add(sub(rest(peer,i),src),sub(rest(peer,j),rest(ci,j)))
-                        local sw=add(sub(b[i],a[i]),sub(b[j],a[j]))
-                        local rx,sx=unit(planar(rw,ry)),unit(planar(sw,sy))
-                        if rx and sx then
-                            local q={0,0,0,swing(ry[1],ry[2],ry[3],sy[1],sy[2],sy[3])}
-                            local x={rotate(q,unpack(rx))}
-                            local half=.5*math.atan2(dot(sy,cross(x,sx)),dot(x,sx))
-                            local twist=scale(sy,math.sin(half))
-                            multiply(q,twist[1],twist[2],twist[3],math.cos(half),q)
-                            multiply(over[ch.j[i][1][1]],q[4],q[5],q[6],q[7],src)
-                        end
-                    end
-                end
+
+local function projectGroups(p,poses,over,sweep)
+    local residual=0
+    if p.links then
+        for _,row in ipairs(p.links) do
+            residual=max(residual,linkProjection(row,poses))
+            for _,cap in ipairs(row.source[6]) do
+                local a,b=row.a[cap[1]],row.b[cap[1]]
+                residual=max(residual,capsuleContacts(p,a,b,cap[2],a,b,cap[3]))
             end
         end
     end
+    if p.dynamic then return max(residual,projectDynamic(p,over,sweep)) end
+    return residual
 end
-
 
 -- Express an animated branch in its solved attachment frame.
 local function reframe(out,pose,src,dst,q)
@@ -1481,6 +1593,12 @@ function M.new(definitions,display,clockGuard,garment)
             for n,j in ipairs(p.order[index].j) do
                 if n>1 and (j[4]>-1 or j[11]) then states.lengthProjection=false;break end
             end
+        end
+    end
+    if garment and garment.targets then
+        obj.direct={}
+        for _,states in ipairs(obj.profiles[1].chains) do
+            for i=2,#states do obj.direct[states[i].node]=states[i] end
         end
     end
     return obj
@@ -2538,7 +2656,526 @@ local function recoverTails(p,poses,over,dt)
     end
 end
 
-local function fitGroups(p,poses,over,reset)
+-- For point-only chains, fit, verify the cached candidate bounds and publish
+-- an optional position snapshot in the same pass. A push invalidates the snapshot.
+-- Anisotropic cones, inside/plane colliders and swept edges use the full solver.
+local function fitPoints(states,over)
+    local prev=states[1]
+    local px,py,pz=prev[1],prev[2],prev[3]
+    local inside=#states.groups>0 and not states.unchecked and px>=prev.minX and px<=prev.maxX and
+        py>=prev.minY and py<=prev.maxY and pz>=prev.minZ and pz<=prev.maxZ
+    if over and states.chain.root_swing then
+        local out=over[prev.node]
+        out[1],out[2],out[3]=px,py,pz
+    end
+    local previousFrame,previousX,previousY,previousZ
+    local changed=false
+    local ch=states.chain
+    local joints=ch.j
+    for n=2,#states do
+        local b=states[n]
+        local x,y,z=b[1],b[2],b[3]
+        local sx,sy,sz=x-px,y-py,z-pz
+        local norm=sx*sx+sy*sy+sz*sz
+        local f=b.animation or b
+        if norm>=1e-14 then
+            local scale=1/sqrt(norm)
+            sx,sy,sz=sx*scale,sy*scale,sz*scale
+        end
+        local j=joints[n]
+        if norm<1e-14 or j[4]>-1 then
+            local dx,dy,dz=f.rx,f.ry,f.rz
+            if ch.bend and n>2 then
+                dx,dy,dz=bentReference(previousFrame,previousX,previousY,previousZ,dx,dy,dz)
+            end
+            if norm<1e-14 then sx,sy,sz=dx,dy,dz end
+            local dot=dx*sx+dy*sy+dz*sz
+            if dot<j[4] and j[4]>-1 then sx,sy,sz=coneDirection(dx,dy,dz,sx,sy,sz,dot,j) end
+        end
+        local length=f.length
+        px,py,pz=px+sx*length,py+sy*length,pz+sz*length
+        if x~=px or y~=py or z~=pz then
+            b.revision=b.revision+1
+            changed=true
+        end
+        b[1],b[2],b[3]=px,py,pz
+        b.fitX,b.fitY,b.fitZ=px,py,pz
+        if over then
+            local out=over[b.node]
+            out[1],out[2],out[3]=px,py,pz
+        end
+        if inside and (px<b.minX or px>b.maxX or py<b.minY or py>b.maxY or pz<b.minZ or pz>b.maxZ) then
+            inside=false
+        end
+        previousFrame=f
+        if length<1e-7 then previousX,previousY,previousZ=f.ux,f.uy,f.uz
+        else previousX,previousY,previousZ=sx,sy,sz end
+    end
+    return changed,inside
+end
+
+-- Repeated point-only contacts need no edge sweep or new trajectory.
+-- Cache a separating plane for each external sphere/capsule on this tick.
+-- The slop is smaller than the support margin; borderline cases still take
+-- the original closest-point operation and projection in authored order.
+local function revisitPoints(ch,states,p,inside,limit)
+    local contacts=inside and states.active or activeContacts(states,p)
+    local pushed=false
+    for iteration=1,limit or 3 do
+        local first,dirty=#states+1,#states+1
+        for i=1,#contacts do
+            local pair=contacts[i]
+            if pair.tick~=states.tick then preparePair(pair,states,p,true) end
+            local a,b=pair.a,pair.b
+            if iteration==1 or pair.testA~=a.revision or pair.testB~=b.revision then
+                pair.testA,pair.testB=a.revision,b.revision
+                local c,rb=pair.body,pair.rB
+                local peak=0
+                if pair.pointV then
+                    pushed=true
+                    peak=projectImpact(a,b,c,1,pair.pointV,pair.px,pair.py,pair.pz,rb,rb,false)
+                end
+                local x,y,z=b[1],b[2],b[3]
+                if peak==0 and pair.tipRevision==b.revision then
+                    if pair.tipGap < -1e-7 then
+                        pushed=true
+                        peak=pushEdge(a,b,1,pair.tipNX,pair.tipNY,pair.tipNZ,-pair.tipGap,false)
+                    end
+                elseif not pair.plane or x*pair.sepX+y*pair.sepY+z*pair.sepZ<=pair.plane then
+                    local box=c.box
+                    if x+rb>=box[1] and x-rb<=box[4] and y+rb>=box[2] and y-rb<=box[5] and z+rb>=box[3] and z-rb<=box[6] then
+                        local _,_,nx,ny,nz,gap=Contacts.closest(b,b,c,rb,rb)
+                        if gap < -1e-7 then
+                            pushed=true
+                            peak=max(peak,pushEdge(a,b,1,nx,ny,nz,-gap,false))
+                        elseif gap>1e-6 then
+                            pair.sepX,pair.sepY,pair.sepZ=nx,ny,nz
+                            pair.plane=supportPlane(c,nx,ny,nz)+rb
+                        end
+                    end
+                end
+                if peak>0 then
+                    b.revision=b.revision+1
+                    if pair.node<dirty then dirty=pair.node end
+                    if peak>1e-7 and pair.node<first then first=pair.node end
+                end
+            end
+        end
+        if first>#states then states.unchecked=dirty<=#states;break end
+        if not fitChain(ch,states,first,true) then states.unchecked=true;break end
+        activeContacts(states,p,dirty)
+    end
+    return pushed
+end
+
+-- Attachments, rotating mounts and driven roots can consume another chain's
+-- output during the next pass. Only independent position constraints can wait.
+local function independentLinks(p,over)
+    if p.def.nested or p.dynamicRotation then return false end
+    local driven={}
+    for _,ch in ipairs(p.order) do
+        if ch.attach then return false end
+        for i=ch.root_swing and 1 or 2,#ch.j do
+            local node=ch.j[i][1][1]
+            if driven[node] then return false end
+            driven[node]=true
+        end
+    end
+    for _,ch in ipairs(p.order) do
+        if not ch.root_swing and (driven[ch.j[1][1][1]] or over[ch.j[1][1][1]]) then return false end
+    end
+    return true
+end
+
+-- Cache connected components once. A bar can write both its own endpoints
+-- and any eligible particle. Include them even if this tick's broad phase misses.
+local function bindIslands(p)
+    local owner={}
+    local parent={}
+    local function root(i)
+        while parent[i]~=i do i=parent[i] end
+        return i
+    end
+    local function join(a,b)
+        parent[root(b)]=root(a)
+    end
+    for i,states in ipairs(p.chains) do
+        parent[i]=i
+        for _,k in ipairs(states) do owner[k]=i end
+    end
+    for _,link in ipairs(p.def.links) do
+        join(link[1],link[2])
+        for _,cap in ipairs(link[6]) do
+            for _,id in ipairs(cap[3]) do join(link[1],owner[p.nodes[id].state]) end
+        end
+    end
+    for _,bar in ipairs(p.activeDynamic or {}) do
+        local a=owner[bar.ownerA]
+        join(a,owner[bar.ownerB])
+        for _,point in ipairs(bar.hits) do join(a,owner[point.state]) end
+    end
+    local groups,byRoot={},{}
+    for i,states in ipairs(p.chains) do
+        local index=root(i)
+        local group=byRoot[index]
+        if not group then
+            group={chains={},links={}}
+            groups[#groups+1]=group
+            byRoot[index]=group
+        end
+        group.chains[#group.chains+1]=states
+        states.chain=p.order[i]
+        states.pointContacts=not states.chain.segment_count or states.chain.segment_count==0
+        for _,mask in ipairs(states.groups) do
+            local col=p.def.cols[mask.collider]
+            if col[10]==2 or col[11] then states.pointContacts=false end
+        end
+        for _,joint in ipairs(states.chain.j) do
+            if joint[11] then states.pointContacts=false end
+        end
+        -- Segment contacts can keep a swept witness. Let the general revisit
+        -- logic consume those revisions even for a stationary pair.
+        if not states.pointContacts then group.feedback=true end
+    end
+    for _,row in ipairs(p.links) do
+        local group=byRoot[root(row.source[1])]
+        group.links[#group.links+1]=row
+    end
+    for _,bar in ipairs(p.activeDynamic or {}) do
+        byRoot[root(owner[bar.ownerA])].feedback=true
+    end
+    p.islands=groups
+end
+
+-- A sub-threshold projection still updates particle history and strip twist.
+-- Save the last *completed* fit separately so the visible translations and
+-- fallback rotations stay exactly those of the previous complete pass.
+local function solveIslands(p,poses,over,reset)
+    if not p.islands then bindIslands(p) end
+    local groups=p.islands
+    for g=1,#groups do
+        local group=groups[g]
+        group.sleeping=false
+        for _,states in ipairs(group.chains) do
+            states.stable=false
+        end
+    end
+    local fitted,partial=false,false
+    for pass=1,16 do
+        local residual=0
+        for g=1,#groups do
+            local group=groups[g]
+            if not group.sleeping then
+                local peak=0
+                for i=1,#group.links do
+                    local row=group.links[i]
+                    local moved=linkProjection(row,poses)
+                    if moved>peak then peak=moved end
+                    for _,cap in ipairs(row.source[6]) do
+                        local a,b=row.a[cap[1]],row.b[cap[1]]
+                        peak=max(peak,capsuleContacts(p,a,b,cap[2],a,b,cap[3]))
+                    end
+                end
+                group.peak=peak
+                if peak>residual then residual=peak end
+            end
+        end
+        if p.dynamic then
+            residual=max(residual,projectDynamic(p,over,pass==1 and not reset and sweptImpact))
+        end
+        if residual<1e-6 then
+            partial=true
+            break
+        end
+        fitted=true
+        for g=1,#groups do
+            local group=groups[g]
+            if not group.sleeping then
+                local quiet=group.peak==0 and not group.feedback
+                local stable=quiet
+                for i=1,#group.chains do
+                    local states=group.chains[i]
+                    if not quiet or not states.stable then
+                        local ch=states.chain
+                        local changed,pushed,inside
+                        if states.pointContacts then
+                            changed,inside=fitPoints(states,over)
+                            if #states.groups>0 then pushed=revisitPoints(ch,states,p,inside) end
+                        else
+                            fitChain(ch,states,2)
+                            resolveEdges(ch,states,p,reset,true)
+                            changed=true
+                        end
+                        states.stable=not changed and not pushed and not states.unchecked
+                        if not states.stable then stable=false end
+                        if pass<16 and (pushed or not states.pointContacts) then
+                            for j=ch.root_swing and 1 or 2,#states do
+                                local k=states[j]
+                                local out=over[k.node]
+                                out[1],out[2],out[3]=k[1],k[2],k[3]
+                            end
+                        end
+                    end
+                end
+                group.sleeping=stable
+            end
+        end
+    end
+    if fitted then
+        for n,ch in ipairs(p.order) do
+            local states=p.chains[n]
+            local first=ch.root_swing and 1 or 2
+            if partial then
+                for i=first,#states do
+                    local k=states[i]
+                    local out=over[k.node]
+                    k.savedX,k.savedY,k.savedZ=k[1],k[2],k[3]
+                    k[1],k[2],k[3]=out[1],out[2],out[3]
+                end
+            end
+            writeOverrides(ch,states,poses,over)
+            if partial then
+                for i=first,#states do
+                    local k=states[i]
+                    k[1],k[2],k[3]=k.savedX,k.savedY,k.savedZ
+                end
+            end
+        end
+    end
+    stripFrames(p,poses,over)
+    rememberDynamic(p,over)
+end
+
+-- A short, compensated solve is suitable for compliant strips. Preserve the
+-- full sweep for rigid links, displacement links and inter-chain capsules.
+local function compliantStrips(def)
+    if not def.links or def.nested then return false end
+    for _,link in ipairs(def.links) do
+        if not link[5] or #link[6]>0 then return false end
+        -- Two free joints can flip between contact branches in a squeeze.
+        -- A gain below 1e-5 is already sub-micrometre on a 10 cm error.
+        -- Above 25%, four compounded passes already reach the gain cap.
+        if #def.chains[link[1]].j<=3 or link[4]<=1e-6 or link[3]<=1e-5 or link[3]>.25 then
+            return false
+        end
+    end
+    return true
+end
+
+-- Only a forest rooted entirely in animation space can publish positions
+-- without provisional rotations. Other rigs keep the staged garment program.
+function M.canSampleStrips(def)
+    if not compliantStrips(def) then return false end
+    local external,bones,owned={},{},{}
+    for _,id in ipairs(def.sources) do external[id]=true end
+    for _,bone in ipairs(def.localBones) do
+        local id,parent=bone[1],bone[2]
+        if bone[7] or external[id] or bones[id] or not (external[parent] or bones[parent]) then return false end
+        bones[id]=parent
+    end
+    for _,rule in ipairs(def.rules) do
+        if external[rule.target] then return false end
+        for _,input in ipairs(rule.inputs) do
+            if not external[input[1]] or not external[input[2]] then return false end
+        end
+    end
+    local function animated(index)
+        local c=def.cols[index]
+        return external[c[1]] and (c[10]~=1 or external[c[2]])
+    end
+    for _,ch in ipairs(def.chains) do
+        local parent=ch.j[1][1][1]
+        if ch.attach or ch.root_swing or not external[parent] then return false end
+        for i=2,#ch.j do
+            local j=ch.j[i]
+            local node=j[1][1]
+            if owned[node] or bones[node]~=parent then return false end
+            for _,index in ipairs(j[7]) do
+                if not animated(index) then return false end
+            end
+            owned[node]=true
+            parent=node
+        end
+    end
+    for node in pairs(bones) do
+        if not owned[node] then return false end
+    end
+    for _,bar in ipairs(def.dynamic or {}) do
+        local c=def.cols[bar[1]]
+        if c[10]==2 or c[3]~=0 or c[4]~=0 or c[5]~=0 then return false end
+        if c[10]==1 and (c[6]~=0 or c[7]~=0 or c[8]~=0) then return false end
+        if bar[4] and not external[bar[4][1]] then return false end
+        for _,index in ipairs(bar[3] or {}) do
+            if not animated(index) then return false end
+        end
+    end
+    return true
+end
+
+-- Combine the attenuation of sixteen small corrections into fewer passes.
+-- The cap keeps adjacent edges from overcorrecting a shared point. A reset
+-- still uses the authored strengths and the full initialization schedule.
+local function prepareStrips(p)
+    if not p.islands then bindIslands(p) end
+    local movable,links={},{}
+    -- Longer strips propagate an endpoint displacement through more joints.
+    -- Budget per connected component so a short strip cannot slow another.
+    p.movable,p.relaxation=movable,links
+    p.stripPasses=0
+    for _,group in ipairs(p.islands) do
+        if #group.links>0 or group.feedback then
+            local longest=0
+            for _,states in ipairs(group.chains) do
+                movable[#movable+1]=states
+                longest=max(longest,#states)
+            end
+            if #group.links>0 then
+                local passes=p.display and 2 or min(8,max(6,longest))
+                p.stripPasses=max(p.stripPasses,passes)
+                for _,row in ipairs(group.links) do
+                    row.passes=passes
+                    row.combined=min(.68,1-(1-row.source[3])^(16/passes))
+                    row.a.strip,row.b.strip=true,true
+                    links[#links+1]=row
+                end
+            end
+        end
+    end
+end
+
+local function solveStrips(p,poses,over,positionsOnly)
+    if not p.movable then prepareStrips(p) end
+    local links,movable=p.relaxation,p.movable
+    local passes=p.stripPasses
+    for pass=1,16 do
+        local peak=0
+        if pass<=passes then
+            for i=1,#links do
+                local row=links[i]
+                if pass<=row.passes then
+                    local residual=linkProjection(row,poses,row.combined)
+                    if residual>0 then
+                        row.a.linkMoved,row.b.linkMoved=row.passes,row.passes
+                        if residual>peak then peak=residual end
+                    end
+                end
+            end
+        end
+        -- Bars still get a swept first visit and their own convergence budget.
+        -- Only their dirty suffixes continue after strip relaxation finishes.
+        local dynamic=p.dynamic and projectDynamic(p,over,pass==1 and sweptImpact) or 0
+        if peak==0 and dynamic==0 then break end
+        for i=1,#movable do
+            local states=movable[i]
+            if states.linkMoved or states.dynamicDirty then
+                local ch=states.chain
+                local first=states.linkMoved and 2 or max(2,states.dynamicDirty)
+                if states.pointContacts then
+                    local inside
+                    if first==2 then
+                        local _,checked=fitPoints(states)
+                        inside=checked
+                    else
+                        fitChain(ch,states,first)
+                    end
+                    if #states.groups>0 then
+                        -- Finish only contacts that are still pushing on the
+                        -- last strip projection. No extra whole-chain sweep.
+                        revisitPoints(ch,states,p,inside,states.linkMoved==pass and 9 or 3)
+                    end
+                else
+                    fitChain(ch,states,first)
+                    resolveEdges(ch,states,p,false,true)
+                end
+                states.linkMoved,states.dynamicDirty=nil,nil
+            end
+        end
+        -- Stop at one micrometre of link correction and 0.01 mm at a bar.
+        if peak<1e-6 and dynamic<1e-5 then break end
+        if pass>=passes and not p.dynamic then break end
+    end
+    if not positionsOnly then
+        -- Strip frames replace swing rotations, except when a width collapses.
+        -- Reconstruct the ordinary fallback only for that exceptional pose.
+        for n=1,#p.chains do
+            local states=p.chains[n]
+            if not states.strip then writeOverrides(p.order[n],states,poses,over) end
+        end
+        if not stripFrames(p,poses,over,true) then
+            for n=1,#p.chains do
+                local states=p.chains[n]
+                if states.strip then writeOverrides(p.order[n],states,poses,over) end
+            end
+            stripFrames(p,poses,over)
+        end
+    end
+    rememberDynamic(p,over)
+end
+
+-- A complete set of independent chains with external rule inputs needs no
+-- provisional rotations. Build the guided pose once for both clocks.
+local function directStep(obj,raw,reset)
+    local p=obj.profiles[1]
+    local targets=obj.garment.targets(raw)
+    p.targets=targets
+    collider_points(p,raw)
+    for n=1,#p.chains do
+        local ch,states=p.order[n],p.chains[n]
+        states.garmentFrames=targets
+        integrate(ch,states,targets,obj.overrides,reset)
+        resolveEdges(ch,states,p,reset,false,not reset)
+        if reset then writeOverrides(ch,states,targets,obj.overrides) end
+    end
+    prepareLinks(p,targets)
+    if reset then
+        solveIslands(p,targets,obj.overrides,true)
+        for _,states in ipairs(p.chains) do states.dynamicDirty=nil end
+    else
+        solveStrips(p,targets,obj.overrides,true)
+    end
+    return reset and obj.overrides or obj.direct
+end
+
+local function directDisplay(obj,raw,over,reset,sameSample)
+    local p=obj.profiles[1]
+    local fixed=sameSample and sameSample.profiles[1]
+    collider_points(p,raw,fixed)
+    local targets=fixed and fixed.targets or obj.garment.targets(raw)
+    for n=1,#p.chains do
+        local ch,states=p.order[n],p.chains[n]
+        states.garmentFrames=targets
+        local base=fixed and fixed.chains[n]
+        for j=1,#states do
+            local k=states[j]
+            remember(k)
+            local shown=over[k.node] or raw[k.node]
+            local x,y,z=shown[1],shown[2],shown[3]
+            if j>1 and not reset then
+                k[1]=x+(k[1]-k.requestX)/3
+                k[2]=y+(k[2]-k.requestY)/3
+                k[3]=z+(k[3]-k.requestZ)/3
+                k.animation=j<#states and base and base[j]
+                if not k.animation then edgeFrame(k,ch.j[j],targets[states[j-1].node],targets[k.node]) end
+            else
+                k[1],k[2],k[3]=x,y,z
+            end
+            k.requestX,k.requestY,k.requestZ=x,y,z
+        end
+        if not reset then
+            fitChain(ch,states,2)
+            resolveEdges(ch,states,p,false)
+        end
+    end
+    if not reset then
+        prepareLinks(p,targets,fixed)
+        solveStrips(p,targets,over,false)
+    else
+        rememberDynamic(p,over)
+    end
+    return over
+end
+
+local function fitGroups(p,poses,over,reset,fixed)
     if p.garmentOrder then
         -- Links and strip rotations reference the guided rest shape, just as
         -- segment fitting does. Author chain indices remain stable.
@@ -2547,6 +3184,19 @@ local function fitGroups(p,poses,over,reset)
             for node,row in pairs(states.garmentFrames) do targets[node]=row end
         end
         poses=targets
+    end
+    if p.def.links then
+        prepareLinks(p,poses,fixed)
+        if p.independentLinks==nil then p.independentLinks=independentLinks(p,over) end
+        if p.independentLinks then
+            if p.shortStrips==nil then p.shortStrips=not p.garmentOrder and compliantStrips(p.def) end
+            if p.shortStrips and not reset then return solveStrips(p,poses,over,false) end
+            solveIslands(p,poses,over,reset)
+            if p.shortStrips then
+                for _,states in ipairs(p.chains) do states.dynamicDirty=nil end
+            end
+            return
+        end
     end
     if p.dynamicOnly then
         p.dynamicCycle=(p.dynamicCycle or 0)+1
@@ -2624,6 +3274,7 @@ local function publishGarment(garment,ch,over)
     end
 end
 function M.step(obj,poses,reset,positionsOnly,historyOnly)
+    if obj.direct then return directStep(obj,poses,reset) end
     local garment=obj.garment
     if garment then garment.begin(poses) end
     for _,p in ipairs(obj.profiles) do
@@ -2651,6 +3302,7 @@ end
 -- Display interpolation runs on its own clock. Sweep from the actual last
 -- displayed pose, including frames without a fixed step, before writing bones.
 function M.display(obj,poses,over,reset,sameSample,dt)
+    if obj.direct then return directDisplay(obj,poses,over,reset,sameSample) end
     local garment=obj.garment
     if garment then garment.begin(poses,over) end
     for pi,p in ipairs(obj.profiles) do
@@ -2758,7 +3410,7 @@ function M.display(obj,poses,over,reset,sameSample,dt)
             p.tailsChecked=true
         end
         if p.coupled and not reset then
-            fitGroups(p,poses,over,false)
+            fitGroups(p,poses,over,false,sameSample and sameSample.profiles[pi])
             if p.tails then recoverTails(p,poses,over,dt or 1/60) end
         end
         if p.dynamic and reset then rememberDynamic(p,over) end
@@ -3282,6 +3934,24 @@ local function garmentProgram(s)
         return row
     end
     local api={}
+    if Solver.canSampleStrips(s.def) then
+        -- The display callback can share this result only on an identical
+        -- fixed sample. Substep buffers are recycled, never cache by address.
+        s.poseGroups={}
+        for _,node in ipairs(s.def.sources) do
+            s.poseGroups[#s.poseGroups+1]={node,bones={}}
+        end
+        function api.targets(inputs)
+            raw=inputs
+            for _,n in ipairs(s.def.sources) do output[n]=inputs[n] end
+            for _,b in ipairs(s.def.localBones) do
+                local n=b[1]
+                output[n]=posed(n,output[b[2]],true,output[n])
+            end
+            return output
+        end
+        return api
+    end
     -- The sweep retains its previous endpoint frames. Copy only the authored
     -- collider mounts; immutable sampled animation remains shared.
     local mounts={}
@@ -3350,7 +4020,7 @@ local function garmentProgram(s)
 end
 
 local function writeDisplay(s,pose,over)
-    if s.garment then pose=s.garment.finish(pose,over) end
+    if s.garment and not s.garment.targets then pose=s.garment.finish(pose,over) end
     writePose(s,pose,over)
 end
 local function step(s,dt)
@@ -3377,7 +4047,7 @@ local function step(s,dt)
             if s.garment and s.garment.bindMounts then
                 s.garment.bindMounts(s.sim.profiles[1]);s.garment.bindMounts(s.display.profiles[1])
             end
-            s.positionSamples=s.sim.profiles[1].independentFrames
+            s.positionSamples=s.sim.direct or s.sim.profiles[1].independentFrames
         end
         s.acc=0;s.nearTick=math.abs(dt-fixed)<=fixed*.125
         local solved=Solver.step(s.sim,pose,true)

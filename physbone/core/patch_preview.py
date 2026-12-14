@@ -129,6 +129,14 @@ class PatchPreview:
                     self.world_nodes.update((source, reference))
         self.world_nodes = sorted(self.world_nodes)
         self.passive = [b[0] for b in self.definition["localBones"] if len(b) > 6 and b[6]]
+        # The worker writes every non-passive local bone. Only reconstruct
+        # animated locals for the other bones and their input transforms.
+        solved = {b[0] - 1 for b in self.definition["localBones"] if len(b) <= 6 or not b[6]}
+        self.animated_locals = [(index, parent) for index, parent in enumerate(self.parents)
+                                if index and index not in solved]
+        self.animated_nodes = sorted(({node - 1 for node in self.world_nodes}
+                                      | {node for pair in self.animated_locals for node in pair}) - {0})
+        self.reply_size = 1 + 8 * len(solved)
         self.bin = Path(__file__).resolve().parents[2] / "bin"
         directory = cache_root or os.environ.get("HD2PB_PREVIEW_CACHE")
         if directory:
@@ -188,22 +196,28 @@ class PatchPreview:
         if self.process.stdout.readline().strip() != b"READY":
             raise self._failure()
 
-    def step(self, root, animated, seconds):
+    def step(self, root, animated, seconds, *, matrices=False):
+        """Accept Blender matrices directly for a unit-scale live session."""
         if self.process is None:
             raise PreviewError("物理预览会话已关闭")
-        if len(animated) != len(self.names) or len(root) != 12 or any(len(row) != 12 for row in animated):
+        size = 4 if matrices else 12
+        if len(animated) != len(self.names) or len(root) != size or any(len(row) != size for row in animated):
             raise PreviewError("物理预览矩阵数量不匹配")
         if not math.isfinite(seconds) or seconds < 0:
             raise PreviewError("物理预览时间或骨架矩阵无效")
         if self.previous is not None and seconds < self.previous:
             self.reset()
         if seconds == self.previous:
-            return self.last_result, 1
+            return self._result(matrices), 1
         dt = self.definition.get("fixed_dt", 1/60) if self.previous is None else seconds - self.previous
-        actor = np.asarray(matrix(root), dtype=np.float64)
-        original = [Matrix.Identity(4)] + [matrix(r) for r in animated]
-        local = [original[0]] + [original[parent].inverted_safe() @ original[i]
-                                  for i, parent in enumerate(self.parents[1:], 1)]
+        actor = np.asarray(root if matrices else matrix(root), dtype=np.float64)
+        original = [None] * len(self.parents)
+        original[0] = Matrix.Identity(4)
+        for i in self.animated_nodes:
+            original[i] = animated[i-1] if matrices else matrix(animated[i-1])
+        local = [None] * len(self.parents)
+        for i, parent in self.animated_locals:
+            local[i] = original[parent].inverted_safe() @ original[i]
         data = [dt]
         for node in self.world_nodes:
             data.extend(packed_pose(actor @ np.asarray(original[node-1], dtype=np.float64)))
@@ -215,7 +229,7 @@ class PatchPreview:
             reply = self.process.stdout.readline().split()
         except OSError as exc:
             raise self._failure() from exc
-        if len(reply) < 9 or reply[0] != b"POSE" or (len(reply)-1) % 8:
+        if len(reply) != self.reply_size or reply[0] != b"POSE":
             raise self._failure()
         for pos in range(1, len(reply), 8):
             node = int(reply[pos])-1
@@ -226,9 +240,17 @@ class PatchPreview:
         world = [original[0]]
         for index, parent in enumerate(self.parents[1:], 1):
             world.append(world[parent] @ local[index])
-        self.last_result = [tuple(t[r][c] for r in range(3) for c in range(4)) for t in world[1:]]
+        self.world = world[1:]
+        self.last_result = None
         self.previous = seconds
-        return self.last_result, 1
+        return self._result(matrices), 1
+
+    def _result(self, matrices):
+        if matrices:
+            return self.world
+        if self.last_result is None:
+            self.last_result = [t[0][:] + t[1][:] + t[2][:] for t in self.world]
+        return self.last_result
 
     def close(self):
         self._stop()

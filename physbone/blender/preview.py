@@ -48,7 +48,10 @@ DATA_UUID_KEY = "hd2pb_preview_uuid"
 DATA_CHAIN_KEY = "hd2pb_chain_uuid"
 DATA_MATERIAL_VARIANT_KEY = "hd2pb_material_variant"
 # Stored on generated Curve and Material datablocks by the retired preview.
-RETIRED_PREVIEW_KIND = "SKIRT_PANEL"
+RETIRED_PREVIEW_KINDS = {
+    "SKIRT_PANEL": (8, 10),
+    "LINK_COLLISION": (7, 7),
+}
 DISPLAY_NAME_KEY = "hd2pb_display_name"
 COLLIDER_ENDPOINT_KEY = "hd2pb_collider_endpoint"
 COLLIDER_KIND_KEY = "hd2pb_collider_kind"
@@ -62,7 +65,6 @@ _KIND_LABELS = {
     properties.PREVIEW_NODE_LIMIT_AXIS: "角限旋转轴",
     properties.PREVIEW_COLLIDER_SHAPE: "碰撞体形状",
     properties.PREVIEW_CHAIN_LINK: "链组连接曲线",
-    properties.PREVIEW_LINK_COLLISION: "链间碰撞体",
     properties.PREVIEW_COLLIDER_ENDPOINT: "碰撞体端点名称",
 }
 
@@ -225,7 +227,6 @@ def _generated_name_identity(obj):
             properties.PREVIEW_NODE_LIMIT_AXIS: "limit-axis",
             properties.PREVIEW_COLLIDER_SHAPE: "collider",
             properties.PREVIEW_CHAIN_LINK: "chain-link",
-            properties.PREVIEW_LINK_COLLISION: "link-collision",
             properties.PREVIEW_COLLIDER_ENDPOINT: "collider-endpoint",
         }
         role = roles.get(getattr(obj, "hd2pb_preview_kind", ""), "preview")
@@ -238,7 +239,6 @@ def _generated_name_identity(obj):
             properties.ENTITY_NODE: "node",
             properties.ENTITY_COLLIDER: "collider-control",
             properties.ENTITY_CHAIN_LINK: "chain-link-control",
-            properties.ENTITY_LINK_COLLISION: "link-collision-control",
         }
         role = roles.get(getattr(obj, "hd2pb_entity_type", ""), "control")
         unique = str(getattr(obj, "hd2pb_controller_uuid", ""))
@@ -353,17 +353,20 @@ def is_preview_object(obj):
 
 def is_retired_preview(obj, owner, project_uuid):
     data = obj.data
+    if data is None:
+        return False
+    kind = data.get(DATA_KIND_KEY)
+    # Inspect saved enum slots directly, including old entries no longer registered.
     return (
-        data is not None and data.get(DATA_KIND_KEY) == RETIRED_PREVIEW_KIND
-        # Read the original numeric enum slots before asking Blender RNA for a removed name.
-        and obj.get(DATA_ENTITY_TYPE_KEY) == 8 and obj.get(DATA_KIND_KEY) == 10
+        kind in RETIRED_PREVIEW_KINDS
+        and (obj.get(DATA_ENTITY_TYPE_KEY), obj.get(DATA_KIND_KEY)) == RETIRED_PREVIEW_KINDS[kind]
         and obj.type == "CURVE" and obj.library is None and data.library is None
         and obj.hd2pb_preview_schema == data.get(DATA_SCHEMA_KEY) == properties.PREVIEW_SCHEMA_VERSION
         and obj.hd2pb_owner_object == data.get(DATA_OWNER_KEY) == owner
         and obj.hd2pb_project_uuid == data.get(DATA_PROJECT_KEY) == project_uuid
         and obj.hd2pb_entity_uuid == data.get(DATA_ENTITY_KEY)
         and ownership.is_valid_uuid(obj.hd2pb_entity_uuid)
-        and data.get(DATA_ENTITY_TYPE_KEY) == RETIRED_PREVIEW_KIND
+        and data.get(DATA_ENTITY_TYPE_KEY) == kind
         and ownership.is_valid_uuid(obj.hd2pb_preview_uuid)
         and ownership.is_valid_uuid(data.get(DATA_UUID_KEY, ""))
         and not obj.hd2pb_controller_schema
@@ -385,7 +388,6 @@ def is_exact_preview_object(obj, owner, project_uuid):
             properties.ENTITY_NODE,
             properties.ENTITY_COLLIDER,
             properties.ENTITY_CHAIN_LINK,
-            properties.ENTITY_LINK_COLLISION,
         }
         and ownership.is_valid_uuid(entity_uuid)
         and kind in _KIND_LABELS
@@ -585,7 +587,6 @@ def _kind_color(project, kind, variant=""):
         properties.PREVIEW_NODE_LIMIT_AXIS: "preview_limit_color",
         properties.PREVIEW_COLLIDER_SHAPE: "preview_collider_color",
         properties.PREVIEW_CHAIN_LINK: "preview_chain_link_color",
-        properties.PREVIEW_LINK_COLLISION: "preview_link_collision_color",
         properties.PREVIEW_COLLIDER_ENDPOINT: "preview_collider_color",
     }[kind]
     return tuple(float(value) for value in getattr(project, field))
@@ -743,7 +744,6 @@ def _effective_isolation_uuid(project):
                 properties.ENTITY_NODE,
                 properties.ENTITY_COLLIDER,
                 properties.ENTITY_CHAIN_LINK,
-                properties.ENTITY_LINK_COLLISION,
             }
             and entity_uuid == isolated
         ):
@@ -829,7 +829,6 @@ def _visible(project, obj):
         properties.PREVIEW_NODE_LIMIT_AXIS: project.preview_show_limits,
         properties.PREVIEW_COLLIDER_SHAPE: project.preview_show_colliders,
         properties.PREVIEW_CHAIN_LINK: project.preview_show_chain_links,
-        properties.PREVIEW_LINK_COLLISION: project.preview_show_link_collisions,
         properties.PREVIEW_COLLIDER_ENDPOINT: project.preview_show_colliders,
     }.get(obj.hd2pb_preview_kind, False)
     if obj.hd2pb_preview_kind in {properties.PREVIEW_NODE_LIMIT, properties.PREVIEW_NODE_LIMIT_AXIS}:
@@ -886,7 +885,6 @@ def _style_object(obj, project):
         properties.PREVIEW_NODE_LIMIT_AXIS,
         properties.PREVIEW_COLLIDER_SHAPE,
         properties.PREVIEW_CHAIN_LINK,
-        properties.PREVIEW_LINK_COLLISION,
     }
     obj.hide_select = not selectable
     preview_layers.style(obj, project)
@@ -1048,8 +1046,6 @@ def _expected_gn_kind(project, obj):
         return "CHAIN"
     if kind == properties.PREVIEW_CHAIN_LINK:
         return "CHAIN"
-    if kind == properties.PREVIEW_LINK_COLLISION:
-        return "LINK_COLLISION"
     if kind == properties.PREVIEW_NODE_RADIUS:
         return "NODE_RADIUS"
     if kind == properties.PREVIEW_NODE_LIMIT:
@@ -1365,14 +1361,6 @@ def _chain_link_endpoints(project, link):
     return chain_a, chain_a.nodes[1], chain_b, chain_b.nodes[1]
 
 
-def _link_collision_endpoints(project, link, collision):
-    chain_a, _top_a, chain_b, _top_b = _chain_link_endpoints(project, link)
-    index = int(collision.local_joint_index)
-    if index < 1 or index >= len(chain_a.nodes) or index >= len(chain_b.nodes):
-        raise ownership.HD2PBError("链间碰撞体的 local Joint 序号超出模拟节点范围")
-    return chain_a, chain_a.nodes[index], chain_b, chain_b.nodes[index]
-
-
 def _two_point_hook_curve(owner, node_a, node_b):
     """构造允许重合端点的两点 Curve；重合时 GN 会稳定退化为球。"""
 
@@ -1436,28 +1424,6 @@ def chain_link_label(project, link):
 
 def chain_link_collection_label(project, link):
     return f"连接 · {chain_link_label(project, link)}"
-
-
-def _link_collision_spec(owner, project, link, collision):
-    _chain_a, node_a, _chain_b, node_b = _link_collision_endpoints(
-        project, link, collision
-    )
-    return PreviewSpec(
-        "LINK_COLLISION",
-        curve=_two_point_hook_curve(owner, node_a, node_b),
-        inputs=(("Radius", float(collision.radius)),),
-        hook_bones=(node_a.bone_name, node_b.bone_name),
-    )
-
-
-def link_collision_label(project, link, collision):
-    _chain_a, node_a, _chain_b, node_b = _link_collision_endpoints(
-        project, link, collision
-    )
-    return (
-        f"链间碰撞 Joint {int(collision.local_joint_index)} · "
-        f"{_safe_label(node_a.bone_name, '节点A')} ↔ {_safe_label(node_b.bone_name, '节点B')}"
-    )
 
 
 def _limit_spec(owner, chain, node_index, preview_height=None):
@@ -1830,32 +1796,6 @@ def stage_chain_link_preview(collection, controller, owner, project, link, stage
         properties.PREVIEW_CHAIN_LINK,
         f"预览 · {chain_link_label(project, link)}",
         _chain_link_spec(owner, project, link),
-        stage,
-        chain_uuid=link.uuid,
-    )
-
-
-def stage_link_collision_preview(
-    collection,
-    controller,
-    owner,
-    project,
-    link,
-    collision,
-    stage,
-):
-    """创建可选择的 LinkCollision 胶囊 Curve，并随两个模拟骨端点更新。"""
-
-    return _new_preview_object(
-        collection,
-        controller,
-        owner,
-        project,
-        properties.ENTITY_LINK_COLLISION,
-        collision.uuid,
-        properties.PREVIEW_LINK_COLLISION,
-        f"预览 · {link_collision_label(project, link, collision)}",
-        _link_collision_spec(owner, project, link, collision),
         stage,
         chain_uuid=link.uuid,
     )
@@ -2352,7 +2292,6 @@ def _sync_spec(index, entity_type, entity_uuid, kind, controller, name, spec, ch
                 properties.PREVIEW_SEGMENT_CAPSULE,
                 properties.PREVIEW_CHAIN_CURVE,
                 properties.PREVIEW_CHAIN_LINK,
-                properties.PREVIEW_LINK_COLLISION,
             }
             or (
                 kind == properties.PREVIEW_COLLIDER_SHAPE
@@ -2450,14 +2389,6 @@ def refresh_entity(owner, entity_type, entity_uuid, index=None, aspects=None):
                     index,
                     (ASPECT_ALL,),
                 )
-                for collision in link.collisions:
-                    refresh_entity(
-                        owner,
-                        properties.ENTITY_LINK_COLLISION,
-                        collision.uuid,
-                        index,
-                        (ASPECT_ALL,),
-                    )
         elif ASPECT_PLANE_GEOMETRY in aspects:
             for collider in project.colliders:
                 if collider.kind == "PLANE":
@@ -2676,30 +2607,8 @@ def refresh_entity(owner, entity_type, entity_uuid, index=None, aspects=None):
                 preview_label,
             )
         return
-    if entity_type == properties.ENTITY_LINK_COLLISION:
-        link = parent
-        controller = _single_controller(index, entity_type, entity_uuid)
-        label = link_collision_label(project, link, entity)
-        set_display_name(controller, label)
-        preview_label = f"预览 · {label}"
-        if ASPECT_ALL in aspects or ASPECT_GEOMETRY in aspects:
-            _sync_spec(
-                index,
-                entity_type,
-                entity_uuid,
-                properties.PREVIEW_LINK_COLLISION,
-                controller,
-                preview_label,
-                _link_collision_spec(owner, project, link, entity),
-                link.uuid,
-            )
-        else:
-            _rename_preview(
-                index,
-                (entity_type, entity_uuid, properties.PREVIEW_LINK_COLLISION),
-                preview_label,
-            )
-        return
+
+
 def _hook_vertex_indices(modifier):
     """安全读取 Hook 的点索引；RNA 损坏时返回 ``None``。"""
 
@@ -2859,11 +2768,6 @@ def preview_issues(owner):
     project = index["project"]
     chains_by_uuid = {chain.uuid: chain for chain in project.chains}
     links_by_uuid = {link.uuid: link for link in project.chain_links}
-    collisions_by_uuid = {
-        collision.uuid: (link, collision)
-        for link in project.chain_links
-        for collision in link.collisions
-    }
     expected = {}
     for chain in project.chains:
         expected[
@@ -2895,18 +2799,6 @@ def preview_issues(owner):
         expected[
             (properties.ENTITY_CHAIN_LINK, link.uuid, properties.PREVIEW_CHAIN_LINK)
         ] = ((properties.ENTITY_CHAIN_LINK, link.uuid), link.uuid, "")
-        for collision in link.collisions:
-            expected[
-                (
-                    properties.ENTITY_LINK_COLLISION,
-                    collision.uuid,
-                    properties.PREVIEW_LINK_COLLISION,
-                )
-            ] = (
-                (properties.ENTITY_LINK_COLLISION, collision.uuid),
-                link.uuid,
-                "",
-            )
     issues = []
     object_uuids = set()
     data_uuids = set()
@@ -2948,7 +2840,6 @@ def preview_issues(owner):
                 properties.PREVIEW_NODE_LIMIT_AXIS,
                 properties.PREVIEW_COLLIDER_SHAPE,
                 properties.PREVIEW_CHAIN_LINK,
-                properties.PREVIEW_LINK_COLLISION,
             }
             if obj.hide_select == selectable or not obj.hide_render:
                 issues.append(f"预览对象“{obj.name}”的可选择或渲染合同损坏")
@@ -3066,20 +2957,6 @@ def preview_issues(owner):
                             expected_bones=(node_a.bone_name, node_b.bone_name),
                         )
                     )
-            elif key[2] == properties.PREVIEW_LINK_COLLISION:
-                resolved = collisions_by_uuid.get(key[1])
-                if resolved is not None:
-                    link, collision = resolved
-                    _chain_a, node_a, _chain_b, node_b = _link_collision_endpoints(
-                        project, link, collision
-                    )
-                    issues.extend(
-                        _chain_hook_issues(
-                            obj,
-                            owner,
-                            expected_bones=(node_a.bone_name, node_b.bone_name),
-                        )
-                    )
             elif (
                 key[2] == properties.PREVIEW_COLLIDER_SHAPE
                 and key[0] == properties.ENTITY_COLLIDER
@@ -3184,7 +3061,7 @@ def preview_issues(owner):
                 f"{_KIND_LABELS[kind]}（{label}）分类材质应有 1 个，当前为 {len(matches)} 个"
             )
     for material in tagged_materials:
-        if material.get(DATA_KIND_KEY) == RETIRED_PREVIEW_KIND:
+        if material.get(DATA_KIND_KEY) in RETIRED_PREVIEW_KINDS:
             continue
         owned_users = material_reference_count(
             exact_objects,
@@ -3707,7 +3584,6 @@ __all__ = (
     "chain_link_anchor_label",
     "chain_link_label",
     "chain_link_collection_label",
-    "link_collision_label",
     "material_reference_count",
     "is_preview_object",
     "is_exact_preview_object",

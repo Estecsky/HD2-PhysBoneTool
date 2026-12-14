@@ -380,13 +380,11 @@ _PROJECT_AUTHORING_FIELDS = (
     "preview_limit_scope",
     "preview_show_colliders",
     "preview_show_chain_links",
-    "preview_show_link_collisions",
     "preview_in_front",
     "preview_xray_nodes",
     "preview_xray_limits",
     "preview_xray_chains",
     "preview_xray_chain_links",
-    "preview_xray_link_collisions",
     "preview_xray_colliders",
     "preview_show_names",
     "preview_show_node_names",
@@ -399,7 +397,6 @@ _PROJECT_AUTHORING_FIELDS = (
     "preview_collider_color",
     "preview_dynamic_collider_color",
     "preview_chain_link_color",
-    "preview_link_collision_color",
     "preview_curve_radius",
     "preview_limit_cone_height",
     "preview_plane_size",
@@ -581,7 +578,7 @@ class HD2PB_OT_migrate_project(Operator):
 
     @classmethod
     def poll(cls, context):
-        owner = ownership.project_owner(context)
+        owner = ownership.project_owner(context, for_ui=True)
         if owner is None:
             return False
         schema_version = owner.data.hd2pb_project.schema_version
@@ -1309,10 +1306,10 @@ class HD2PB_OT_remove_chain(Operator):
             return _cancel(self, exc)
 
 
-def _selected_chain_groups(context):
+def _selected_chain_groups(context, *, for_ui=False):
     """严格解析物体模式中恰好两个正式 Chain Curve。"""
 
-    selected = tuple(context.selected_objects or ())
+    selected = tuple(getattr(context, "selected_objects", None) or ())
     if context.mode != "OBJECT" or len(selected) != 2:
         raise ownership.HD2PBError("请在物体模式恰好选中两条不同的物理骨链曲线")
     resolved = []
@@ -1328,20 +1325,34 @@ def _selected_chain_groups(context):
                 obj,
                 expected_type=properties.ENTITY_CHAIN,
                 require_unique=True,
+                for_ui=for_ui,
             )
         )
     owner = resolved[0][0]
     project = resolved[0][1]
     if resolved[1][0] != owner or resolved[1][1] != project:
         raise ownership.HD2PBError("两个骨链必须属于同一个物理骨项目")
-    preview_index = preview.build_project_index(owner)
-    for obj in selected:
-        preview.validate_selectable_preview(
-            preview_index,
-            obj,
-            properties.ENTITY_CHAIN,
-            properties.PREVIEW_CHAIN_CURVE,
-        )
+    # The two pairing buttons poll the same selection during every redraw.
+    # Only share their read-only result. Each execute still validates all
+    # controller, Geometry Nodes and material ownership information afresh.
+    session = None
+    if for_ui:
+        from . import motion_preview
+        session = motion_preview._SESSION
+    if session and session.owner != owner:
+        session = None
+    pair = tuple((obj.as_pointer(), obj.hd2pb_entity_uuid) for obj in selected) if session else None
+    if not session or session.checked_chain_pair != pair:
+        preview_index = preview.build_project_index(owner)
+        for obj in selected:
+            preview.validate_selectable_preview(
+                preview_index,
+                obj,
+                properties.ENTITY_CHAIN,
+                properties.PREVIEW_CHAIN_CURVE,
+            )
+        if session:
+            session.checked_chain_pair = pair
     chains = [resolved[0][2], resolved[1][2]]
     if chains[0].uuid == chains[1].uuid:
         raise ownership.HD2PBError("选中的曲线必须属于两条不同的物理骨链")
@@ -1350,19 +1361,7 @@ def _selected_chain_groups(context):
     return owner, project, chains[0], chains[1]
 
 
-class _SelectedChainCurves:
-    @classmethod
-    def poll(cls, context):
-        if context.mode != "OBJECT":
-            return False
-        try:
-            _selected_chain_groups(context)
-            return True
-        except (ownership.HD2PBError, AttributeError, ReferenceError, RuntimeError, TypeError):
-            return False
-
-
-class HD2PB_OT_add_chain_link(_SelectedChainCurves, Operator):
+class HD2PB_OT_add_chain_link(Operator):
     """从物体模式选中的两条正式骨链建立组级共同运动连接。"""
 
     bl_idname = "hd2pb.add_chain_link"
@@ -1372,6 +1371,16 @@ class HD2PB_OT_add_chain_link(_SelectedChainCurves, Operator):
         "主连接允许两条链的模拟节点数不同，不会创建节点距离带"
     )
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        if context.mode != "OBJECT":
+            return False
+        try:
+            _selected_chain_groups(context, for_ui=True)
+            return True
+        except (ownership.HD2PBError, AttributeError, ReferenceError, RuntimeError, TypeError):
+            return False
 
     def execute(self, context):
         project = None
@@ -1418,106 +1427,12 @@ class HD2PB_OT_add_chain_link(_SelectedChainCurves, Operator):
             return _cancel(self, exc)
 
 
-class HD2PB_OT_build_link_collisions(Operator):
-    """为活动主 ChainLink 原子生成完整的同序动态胶囊子表。"""
-
-    bl_idname = "hd2pb.build_link_collisions"
-    bl_label = "创建或重建链间碰撞体"
-    bl_description = (
-        "仅在选中主链组连接曲线时可用。两条骨链的模拟节点数必须一致；"
-        "成功后从 local Joint 1 开始完整替换全部子项，不等长时保留原有子项不变"
-    )
-    bl_options = {"REGISTER", "UNDO"}
-
-    @classmethod
-    def poll(cls, context):
-        if context.mode != "OBJECT":
-            return False
-        obj = context.object
-        if (
-            obj is None
-            or getattr(obj, "hd2pb_preview_kind", properties.PREVIEW_NONE)
-            != properties.PREVIEW_CHAIN_LINK
-        ):
-            return False
-        try:
-            ownership.resolve_controller(
-                obj,
-                expected_type=properties.ENTITY_CHAIN_LINK,
-                require_unique=True,
-            )
-            return True
-        except (ownership.HD2PBError, AttributeError, ReferenceError, RuntimeError, TypeError):
-            return False
-
-    def execute(self, context):
-        project = None
-        snapshot = None
-        try:
-            owner, project, link, _parent = ownership.resolve_controller(
-                context.object,
-                expected_type=properties.ENTITY_CHAIN_LINK,
-                require_unique=True,
-            )
-            chains = {chain.uuid: chain for chain in project.chains}
-            chain_a = chains.get(link.chain_a_uuid)
-            chain_b = chains.get(link.chain_b_uuid)
-            if chain_a is None or chain_b is None:
-                raise ownership.HD2PBError("当前链组连接引用的骨链已经不存在")
-            simulated_a = len(chain_a.nodes) - 1
-            simulated_b = len(chain_b.nodes) - 1
-            if simulated_a != simulated_b:
-                raise ownership.HD2PBError(
-                    f"创建链间碰撞体要求两条骨链的模拟节点数一致；当前为 "
-                    f"{simulated_a} 与 {simulated_b}。原有子项保持不变"
-                )
-            if simulated_a < 1:
-                raise ownership.HD2PBError("每条骨链至少需要一个模拟节点")
-            prepared = []
-            for local_index in range(1, len(chain_a.nodes)):
-                node_a = chain_a.nodes[local_index]
-                node_b = chain_b.nodes[local_index]
-                radius = max(min(float(node_a.radius), float(node_b.radius)), 1.0e-6)
-                prepared.append((local_index, radius))
-
-            controllers.preflight_project_rebuild(owner, context_scene=context.scene)
-            snapshot = _snapshot_project(project)
-            link.collisions.clear()
-            for local_index, radius in prepared:
-                collision = link.collisions.add()
-                collision.uuid = ownership.new_uuid()
-                collision.local_joint_index = local_index
-                collision.radius = radius
-                collision.group_mask = 1
-                collision.collision_mask = 0x7FFFFFFF
-            controllers.rebuild_project_controllers(owner, context_scene=context.scene)
-            try:
-                controllers.select_entity_controller(
-                    context,
-                    owner,
-                    properties.ENTITY_CHAIN_LINK,
-                    link.uuid,
-                )
-            except Exception as selection_exc:
-                print(f"链间碰撞体已重建，但主连接自动选择失败：{selection_exc}")
-            _remember_navigation_after_commit(self, context, owner)
-            self.report(
-                {"INFO"},
-                f"已从 local Joint 1 开始完整生成 {len(prepared)} 个链间碰撞体",
-            )
-            return {"FINISHED"}
-        except Exception as exc:
-            if project is not None and snapshot is not None:
-                return _cancel_with_rollback(self, project, snapshot, exc)
-            return _cancel(self, exc)
-
-
 class HD2PB_OT_remove_chain_link(Operator):
-    """按稳定 UUID 删除主 ChainLink 及其全部 LinkCollision child。"""
+    """按稳定 UUID 删除链组连接，独立碰撞体不受影响。"""
 
     bl_idname = "hd2pb.remove_chain_link"
     bl_label = "删除链组连接"
-    bl_description = "删除当前链组连接及其全部链间碰撞体；不会删除任何骨链、节点或骨骼"
+    bl_description = "删除当前链组连接，保留物理骨链、节点和已配对的动态胶囊"
     bl_options = {"REGISTER", "UNDO"}
 
     entity_uuid: StringProperty(
@@ -1552,7 +1467,7 @@ class HD2PB_OT_remove_chain_link(Operator):
                 min(project.chain_link_index, len(project.chain_links) - 1),
             )
             _remember_navigation_after_commit(self, context, owner)
-            self.report({"INFO"}, f"已删除链组连接“{name}”及其全部链间碰撞体")
+            self.report({"INFO"}, f"已删除链组连接“{name}”")
             return {"FINISHED"}
         except Exception as exc:
             if project is not None and snapshot is not None:
@@ -1686,7 +1601,7 @@ class HD2PB_OT_add_collider(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT" and ownership.project_owner(context) is not None
+        return context.mode == "OBJECT" and ownership.project_owner(context, for_ui=True) is not None
 
     def execute(self, context):
         owner = ownership.project_owner(context, remember=True)
@@ -1767,18 +1682,74 @@ class HD2PB_OT_create_dynamic_collider_from_bone(_CreateBoneCollider, Operator):
         return all(b.name in simulated for b in context.selected_pose_bones)
 
 
-class HD2PB_OT_create_dynamic_colliders_between_chains(_SelectedChainCurves, Operator):
+def _capsule_pair_selection(context, *, for_ui=False):
+    """Accept exactly two chain curves or the single link joining them."""
+    if context.mode != "OBJECT":
+        raise ownership.HD2PBError("请在物体模式选择两条骨链曲线或一条链组连接曲线")
+    obj = context.object
+    if getattr(obj, "hd2pb_preview_kind", None) == properties.PREVIEW_CHAIN_LINK:
+        selected = getattr(context, "selected_objects", None)
+        if selected is None:
+            selected = context.view_layer.objects.selected
+        if obj.type != "CURVE" or len(selected) != 1 or selected[0] != obj:
+            raise ownership.HD2PBError("请单独选中一条链组连接曲线")
+        owner, project, link, _ = ownership.resolve_controller(
+            obj, expected_type=properties.ENTITY_CHAIN_LINK, require_unique=True, for_ui=for_ui
+        )
+        if not for_ui:
+            preview.validate_selectable_preview(
+                preview.build_project_index(owner), obj,
+                properties.ENTITY_CHAIN_LINK, properties.PREVIEW_CHAIN_LINK,
+            )
+        left, _, right, _ = preview._chain_link_endpoints(project, link)
+        if left.uuid == right.uuid:
+            raise ownership.HD2PBError("链组连接必须引用两条不同的骨链")
+        return owner, project, left, right, link
+
+    owner, project, left, right = _selected_chain_groups(context, for_ui=for_ui)
+    # A direct two-curve selection may also have a legacy link to migrate.
+    link = None
+    if not for_ui:
+        pair = {left.uuid, right.uuid}
+        link = next((item for item in project.chain_links
+                     if {item.chain_a_uuid, item.chain_b_uuid} == pair), None)
+    return owner, project, left, right, link
+
+
+class HD2PB_OT_create_dynamic_colliders_between_chains(Operator):
+    """将两条骨链的同序物理节点配对成独立动态胶囊。"""
+
     bl_idname = "hd2pb.create_dynamic_colliders_between_chains"
-    bl_label = "配对选中的两条骨链曲线"
-    bl_description = "在两条选中曲线的同序物理节点间创建动态胶囊，到较短链末端结束，已有胶囊保留"
+    bl_label = "配对创建动态胶囊"
+    bl_description = (
+        "双选同一项目的骨链曲线，或单选链组连接曲线，按同序物理节点配对到短链末端。"
+        "保留已有动态胶囊，旧版连接中的胶囊会转为独立动态胶囊"
+    )
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            _capsule_pair_selection(context, for_ui=True)
+            return True
+        except (ownership.HD2PBError, AttributeError, ReferenceError, RuntimeError, TypeError):
+            return False
 
     def execute(self, context):
         project = snapshot = None
         try:
-            owner, project, left, right = _selected_chain_groups(context)
-            left_nodes = left.nodes[0 if left.root_swing else 1:]
-            right_nodes = right.nodes[0 if right.root_swing else 1:]
+            owner, project, left, right, link = _capsule_pair_selection(context)
+            restore_link = getattr(context.object, "hd2pb_preview_kind", None) == properties.PREVIEW_CHAIN_LINK
+            legacy = {c.local_joint_index: c for c in link.collisions} if link else {}
+            if legacy:
+                # Legacy links always skipped the driver, even with root swing.
+                if (len(left.nodes) != len(right.nodes) or len(legacy) != len(link.collisions)
+                        or set(legacy) != set(range(1, len(left.nodes)))):
+                    raise ownership.HD2PBError("旧版胶囊与骨链节点不匹配，已保留原有数据")
+                left_nodes, right_nodes = left.nodes[1:], right.nodes[1:]
+            else:
+                left_nodes = left.nodes[0 if left.root_swing else 1:]
+                right_nodes = right.nodes[0 if right.root_swing else 1:]
             existing = {
                 frozenset((c.bone_name, c.bone_name_b))
                 for c in project.colliders
@@ -1786,7 +1757,7 @@ class HD2PB_OT_create_dynamic_colliders_between_chains(_SelectedChainCurves, Ope
             }
             simulated = ownership.simulated_bone_names(project)
             pending = []
-            for a, b in zip(left_nodes, right_nodes):
+            for index, (a, b) in enumerate(zip(left_nodes, right_nodes), 1):
                 issue = ownership.collider_attachment_issue(
                     owner, simulated, "CAPSULE", True, a.bone_name, b.bone_name
                 )
@@ -1794,37 +1765,52 @@ class HD2PB_OT_create_dynamic_colliders_between_chains(_SelectedChainCurves, Ope
                     raise ownership.HD2PBError(issue)
                 pair = frozenset((a.bone_name, b.bone_name))
                 if pair not in existing:
-                    pending.append((a.bone_name, b.bone_name, min(a.radius, b.radius)))
+                    pending.append((a, b, legacy.get(index)))
                     existing.add(pair)
-            if not pending:
+            if not pending and not legacy:
                 self.report({"INFO"}, "所有对应节点已配对")
                 return {"FINISHED"}
             controllers.preflight_project_rebuild(owner, context_scene=context.scene)
             snapshot = _snapshot_project(project)
             chain_ids = (left.uuid, right.uuid)
             active_id = getattr(context.object, "hd2pb_entity_uuid", "")
-            for a, b, radius in pending:
-                collider = _append_collider(owner, project, a, b, "CAPSULE", True)
-                collider.radius = max(1.e-6, radius)
+            for a, b, old in pending:
+                collider = _append_collider(owner, project, a.bone_name, b.bone_name, "CAPSULE", True)
+                if old is None:
+                    collider.radius = max(1.e-6, min(a.radius, b.radius))
+                else:
+                    collider.radius = old.radius
+                    collider.group_mask = old.group_mask
+                    collider.collision_mask = old.collision_mask
+            if legacy:
+                if project.preview_isolate_entity_uuid in {item.uuid for item in legacy.values()}:
+                    project.preview_isolate_entity_uuid = ""
+                link.collisions.clear()
             controllers.rebuild_project_controllers(owner, context_scene=context.scene)
-            project.collider_index = len(project.colliders) - 1
+            if pending:
+                project.collider_index = len(project.colliders) - 1
         except Exception as exc:
             if snapshot is not None:
                 return _cancel_with_rollback(self, project, snapshot, exc)
             return _cancel(self, exc)
 
         _remember_navigation_after_commit(self, context, owner)
-        # Rebuilding the projections replaced the selected objects. Restore the
-        # two curves by UUID so the user can repeat the operation after an edit.
-        index = preview.build_project_index(owner)
-        for chain_id in chain_ids:
-            key = (properties.ENTITY_CHAIN, chain_id, properties.PREVIEW_CHAIN_CURVE)
-            for curve in index["previews"].get(key, ()):
-                if curve.visible_get(view_layer=context.view_layer):
-                    curve.select_set(True)
-                    if chain_id == active_id:
-                        context.view_layer.objects.active = curve
-        self.report({"INFO"}, f"已在两条骨链曲线间创建 {len(pending)} 个动态胶囊")
+        # Rebuilding replaces projection objects. Restore the original selection by UUID.
+        try:
+            if restore_link:
+                controllers.select_entity_controller(context, owner, properties.ENTITY_CHAIN_LINK, active_id)
+            else:
+                index = preview.build_project_index(owner)
+                for chain_id in chain_ids:
+                    key = (properties.ENTITY_CHAIN, chain_id, properties.PREVIEW_CHAIN_CURVE)
+                    for curve in index["previews"].get(key, ()):
+                        if curve.visible_get(view_layer=context.view_layer):
+                            curve.select_set(True)
+                            if chain_id == active_id:
+                                context.view_layer.objects.active = curve
+        except (ownership.HD2PBError, ReferenceError, RuntimeError) as exc:
+            self.report({"WARNING"}, f"动态胶囊已配对，恢复原选择失败：{exc}")
+        self.report({"INFO"}, f"配对完成，新增 {len(pending)} 个动态胶囊")
         return {"FINISHED"}
 
 
@@ -2600,7 +2586,7 @@ class HD2PB_OT_export_v1(Operator, ExportHelper):
     @classmethod
     def poll(cls, context):
         try:
-            owner = ownership.explicit_export_owner(context)
+            owner = ownership.explicit_export_owner(context, for_ui=True)
             ownership.ensure_authoring_owner(owner)
             return True
         except (
@@ -2765,10 +2751,9 @@ class HD2PB_OT_preview_isolate(Operator):
                     properties.ENTITY_NODE,
                     properties.ENTITY_COLLIDER,
                     properties.ENTITY_CHAIN_LINK,
-                    properties.ENTITY_LINK_COLLISION,
                 }:
                     raise ownership.HD2PBError(
-                        "只有 Chain、Node、Collider、ChainLink 或 LinkCollision 可以作为隔离目标"
+                        "只能隔离骨链、节点、碰撞体或链组连接"
                     )
                 project.preview_isolate_entity_uuid = entity.uuid
                 label = "已隔离当前物理骨实体；可随时点击“清除预览隔离”恢复"
@@ -3273,6 +3258,7 @@ class HD2PB_OT_apply_limit_ramp(Operator):
                 obj,
                 expected_type=properties.ENTITY_CHAIN,
                 require_unique=True,
+                for_ui=True,
             )
         except (
             ownership.HD2PBError,
@@ -3539,7 +3525,7 @@ class HD2PB_OT_select_controller(Operator):
     bl_label = "选择物理骨编辑对象"
     bl_description = (
         "按项目 UUID、实体类型和实体 UUID 在当前 View Layer 选择唯一编辑入口；Chain、Collider、"
-        "ChainLink 和 LinkCollision 会选择彩色 Curve，其他类型选择 Empty"
+        "ChainLink 会选择彩色 Curve，其他类型选择 Empty"
     )
 
     entity_type: EnumProperty(
@@ -3611,7 +3597,7 @@ class HD2PB_OT_switch_mode(Operator):
 
     @classmethod
     def poll(cls, context):
-        return ownership.project_owner(context) is not None
+        return ownership.project_owner(context, for_ui=True) is not None
 
     def execute(self, context):
         try:
@@ -3874,7 +3860,6 @@ CLASSES = (
     HD2PB_OT_remove_chain,
     HD2PB_OT_append_tail_helper,
     HD2PB_OT_add_chain_link,
-    HD2PB_OT_build_link_collisions,
     HD2PB_OT_remove_chain_link,
     HD2PB_OT_create_chain_from_selection,
     HD2PB_OT_rename_bone_chain,

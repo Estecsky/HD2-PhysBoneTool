@@ -26,6 +26,7 @@ def _resolved(context, entity_type=None):
             context.object,
             expected_type=entity_type,
             require_unique=True,
+            for_ui=True,
         )
     except (
         ownership.HD2PBError,
@@ -78,7 +79,7 @@ class HD2PB_PT_object_identity(Panel):
 
     def draw(self, context):
         layout = self.layout
-        owner, project, _entity, _parent = ownership.resolve_controller(context.object)
+        owner, project, _entity, _parent = ownership.resolve_controller(context.object, for_ui=True)
         type_name = dict(
             (identifier, label)
             for identifier, label, _description in properties.ENTITY_TYPE_ITEMS
@@ -115,7 +116,7 @@ class HD2PB_PT_object_project(Panel):
     def draw(self, context):
         layout = self.layout
         _owner, project, _entity, _parent = ownership.resolve_controller(
-            context.object, properties.ENTITY_PROJECT
+            context.object, properties.ENTITY_PROJECT, for_ui=True
         )
         layout.prop(project, "fixed_dt")
 
@@ -137,7 +138,7 @@ class HD2PB_PT_object_profile(Panel):
     def draw(self, context):
         layout = self.layout
         _owner, _project, profile, _parent = ownership.resolve_controller(
-            context.object, properties.ENTITY_PROFILE
+            context.object, properties.ENTITY_PROFILE, for_ui=True
         )
         layout.prop(profile, "display_name")
         layout.prop(profile, "stiffness")
@@ -169,7 +170,7 @@ class HD2PB_PT_object_chain(Panel):
     def draw(self, context):
         layout = self.layout
         _owner, project, chain, _parent = ownership.resolve_controller(
-            context.object, properties.ENTITY_CHAIN
+            context.object, properties.ENTITY_CHAIN, for_ui=True
         )
         layout.prop(chain, "display_name")
         draw_chain_contacts(layout, project, chain)
@@ -246,7 +247,7 @@ class HD2PB_PT_object_node(Panel):
     def draw(self, context):
         layout = self.layout
         _owner, _project, node, chain = ownership.resolve_controller(
-            context.object, properties.ENTITY_NODE
+            context.object, properties.ENTITY_NODE, for_ui=True
         )
         index = next((i for i, item in enumerate(chain.nodes) if item.uuid == node.uuid), -1)
         layout.label(text=f"所属链：{chain.display_name}", icon="CONSTRAINT_BONE")
@@ -313,7 +314,7 @@ class HD2PB_PT_object_collider(Panel):
     def draw(self, context):
         layout = self.layout
         owner, project, collider, _parent = ownership.resolve_controller(
-            context.object, properties.ENTITY_COLLIDER
+            context.object, properties.ENTITY_COLLIDER, for_ui=True
         )
         layout.prop(collider, "display_name")
         shape = layout.row()
@@ -378,7 +379,7 @@ def _chain_link_endpoint(project, chain_uuid):
 
 
 class HD2PB_PT_object_chain_link(Panel):
-    """ChainLink Curve 的组级共同运动参数和 child 管理入口。"""
+    """链组连接参数和动态胶囊配对入口。"""
 
     bl_label = "链组连接参数"
     bl_idname = "HD2PB_PT_object_chain_link"
@@ -396,6 +397,7 @@ class HD2PB_PT_object_chain_link(Panel):
         _owner, project, link, _parent = ownership.resolve_controller(
             context.object,
             properties.ENTITY_CHAIN_LINK,
+            for_ui=True,
         )
         layout.prop(link, "display_name")
         endpoints = layout.box()
@@ -405,51 +407,16 @@ class HD2PB_PT_object_chain_link(Panel):
         layout.prop(link, "coupling")
         layout.prop(link, "strip_constraint")
         layout.prop(link, "max_correction")
-        layout.label(text=f"链间碰撞体：{len(link.collisions)} 个（从 local Joint 1 开始）")
+        if link.collisions:
+            layout.label(text="配对后旧胶囊将改为独立动态胶囊，可与身体碰撞", icon="INFO")
         layout.operator(
-            "hd2pb.build_link_collisions",
-            text="创建或重建完整链间碰撞体",
+            "hd2pb.create_dynamic_colliders_between_chains",
             icon="META_CAPSULE",
         )
         layout.operator("hd2pb.preview_isolate", text="隔离此链组连接预览", icon="HIDE_OFF").action = "ISOLATE"
         _draw_parameter_tools(layout)
         remove = layout.operator("hd2pb.remove_chain_link", text="删除当前链组连接", icon="TRASH")
         remove.entity_uuid = link.uuid
-
-
-class HD2PB_PT_object_link_collision(Panel):
-    """LinkCollision Curve 的动态胶囊过滤与半径参数。"""
-
-    bl_label = "链间碰撞体参数"
-    bl_idname = "HD2PB_PT_object_link_collision"
-    bl_parent_id = "HD2PB_PT_object_identity"
-    bl_space_type = "PROPERTIES"
-    bl_region_type = "WINDOW"
-    bl_context = "object"
-
-    @classmethod
-    def poll(cls, context):
-        return _resolved(context, properties.ENTITY_LINK_COLLISION) is not None
-
-    def draw(self, context):
-        layout = self.layout
-        _owner, project, collision, link = ownership.resolve_controller(
-            context.object,
-            properties.ENTITY_LINK_COLLISION,
-        )
-        endpoints = layout.box()
-        endpoints.label(text="骨链 A：" + _chain_link_endpoint(project, link.chain_a_uuid))
-        endpoints.label(text="骨链 B：" + _chain_link_endpoint(project, link.chain_b_uuid))
-        endpoints.label(
-            text=f"local Joint：{int(collision.local_joint_index)}（0 是隐藏 driver，永不允许）",
-            icon="BONE_DATA",
-        )
-        layout.prop(collision, "radius")
-        draw_mask_field(layout, collision, "group_mask")
-        draw_mask_field(layout, collision, "collision_mask")
-        layout.label(text="链间碰撞所属组和允许组均不可为 0", icon="INFO")
-        layout.label(text="胶囊两个端点每轮从两条链的当前模拟位置重建", icon="INFO")
-        layout.operator("hd2pb.preview_isolate", text="隔离此链间碰撞体", icon="HIDE_OFF").action = "ISOLATE"
 
 
 class HD2PB_PT_object_diagnostics(Panel):
@@ -474,7 +441,6 @@ class HD2PB_PT_object_diagnostics(Panel):
                         properties.PREVIEW_CHAIN_CURVE,
                         properties.PREVIEW_COLLIDER_SHAPE,
                         properties.PREVIEW_CHAIN_LINK,
-                        properties.PREVIEW_LINK_COLLISION,
                     }
                 )
                 and ownership.controller_problem(obj)
@@ -511,7 +477,6 @@ CLASSES = (
     HD2PB_PT_object_node,
     HD2PB_PT_object_collider,
     HD2PB_PT_object_chain_link,
-    HD2PB_PT_object_link_collision,
     HD2PB_PT_object_diagnostics,
 )
 

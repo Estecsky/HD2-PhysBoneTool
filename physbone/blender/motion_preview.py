@@ -4,6 +4,7 @@ Only session-owned copies are posed. The source rest rig, mesh, weights,
 constraints and animation are never modified; save/load/undo/unregister stop
 the session and remove its temporary objects before Blender serializes them.
 """
+from array import array
 import copy
 import json
 import math
@@ -30,10 +31,14 @@ _CLEANUP_PENDING = False
 
 
 def _packed(matrix, scale=1.0):
+    if scale == 1.:
+        return matrix[0][:] + matrix[1][:] + matrix[2][:]
     return tuple(float(matrix[r][c]) * (scale if c == 3 else 1.) for r in range(3) for c in range(4))
 
 
 def _unpacked(values, scale=1.0):
+    if scale == 1.:
+        return Matrix((values[:4], values[4:8], values[8:], (0., 0., 0., 1.)))
     return Matrix(tuple(tuple(values[r * 4 + c] / (scale if c == 3 else 1.)
                               for c in range(4)) for r in range(3)) + ((0., 0., 0., 1.),))
 
@@ -100,6 +105,23 @@ def _signature(owner):
     return tuple((b.name, b.parent.name if b.parent else '') for b in owner.data.bones)
 
 
+def _preview_inputs(owner):
+    """Snapshot stored inputs without revalidating or serializing the entire program."""
+    project = ownership.ensure_authoring_owner(owner)
+    # Read the registered PropertyGroup, not the armature's custom-property
+    # mirror. Blender 5 can retain a stale copy of the latter on file import.
+    fields = ('profiles', 'chains', 'colliders', 'chain_links', 'pose_drivers')
+    records = tuple([row.to_dict() for row in project.get(field, ())] for field in fields)
+    bones = owner.data.bones
+    rest = array('f', [0.]) * (16 * len(bones))
+    bones.foreach_get('matrix_local', rest)
+    flags = tuple((bone.use_inherit_rotation, bone.inherit_scale, bone.get(pose_drivers.MARKER),
+                   bone.get('HD2BT_WorkRigSourceBone')) for bone in bones)
+    # Replays can also read Text blocks and scene selection.
+    facing = adapter_v1._embedded_preview_facing(owner)
+    return project.fixed_dt, _object_scale(owner), records, rest.tobytes(), flags, facing
+
+
 class Session:
     def __init__(self, owner, *, test_motion=False, cache_root=None,
                  target_only=False, use_pose_drivers=False, builtin_clip='', animation_data=None):
@@ -131,11 +153,16 @@ class Session:
         if self.use_pose_drivers:
             pose_drivers.validate(owner)
         self.driver_digest = pose_drivers.configuration(owner) if self.use_pose_drivers else ''
+        self.drivers_pending = False
         document = None
         self.scale = _object_scale(owner)
         if not target_only:
             document, self.scale = _document(owner, use_pose_drivers=self.use_pose_drivers)
         self.digest = json.dumps(document, sort_keys=True, allow_nan=False)
+        self.preview_inputs = None if target_only else _preview_inputs(owner)
+        self.controller_lookups = {}
+        self.checked_chain_pair = None
+        self.wake_timer = None
         try:
             if not target_only:
                 self.native = open_motion_preview(document, cache_root=cache_root)
@@ -199,6 +226,22 @@ class Session:
         if self.display.hide_get(view_layer=self.view_layer) != hidden:
             self.display.hide_set(hidden, view_layer=self.view_layer)
 
+    def set_window_updates(self, enabled):
+        # The app timer still owns all stepping. Give an idle Blender window
+        # a wakeup while playing so it need not wait for the next mouse event.
+        if bpy.app.background:
+            return
+        wm = bpy.context.window_manager
+        if enabled and self.wake_timer is None and bpy.context.window:
+            self.wake_timer = wm.event_timer_add(1 / 60, window=bpy.context.window)
+        elif not enabled and self.wake_timer is not None:
+            timer, self.wake_timer = self.wake_timer, None
+            try:
+                wm.event_timer_remove(timer)
+            except (ReferenceError, RuntimeError):
+                # Closing the playback window may have removed its timer.
+                pass
+
     def set_paused(self, paused):
         self.paused = paused
         # Waiting while paused must not become simulation time on resume.
@@ -230,9 +273,17 @@ class Session:
             self.animation_elapsed = max(0., self.animation_elapsed + self.elapsed - previous_elapsed)
         self.last_wall = now
         if self.elapsed - self.last_config_check >= .2 or seconds is not None:
-            if self.builtin and self.builtin.rest_signature(owner) != self.builtin.signature:
-                raise PreviewError('预览期间 Rest 骨架已更改，请重新开始动画预览')
-            if not self.target_only:
+            inputs = None if self.target_only else _preview_inputs(owner)
+            changed = inputs != self.preview_inputs
+            if not changed and not self.target_only and self.use_pose_drivers:
+                if any(rule.enabled for rule in owner.data.hd2pb_project.pose_drivers):
+                    adapter_v1.validate_pose_basis(owner)
+            if self.builtin and (self.target_only or changed):
+                if self.builtin.rest_signature(owner) != self.builtin.signature:
+                    raise PreviewError('预览期间 Rest 骨架已更改，请重新开始动画预览')
+            if self.target_only:
+                self.scale = _object_scale(owner)
+            elif changed:
                 document, scale = _document(owner, use_pose_drivers=self.use_pose_drivers)
                 digest = json.dumps(document, sort_keys=True, allow_nan=False)
                 if digest != self.digest:
@@ -240,13 +291,15 @@ class Session:
                     self.native.close()
                     self.native, self.digest, self.scale = replacement, digest, scale
                     self.animation_pose = None
-            else:
-                self.scale = _object_scale(owner)
-            if self.use_pose_drivers and not self.paused:
+            if self.use_pose_drivers and (self.target_only or changed):
+                self.drivers_pending = True
+            if self.drivers_pending and not self.paused:
                 driver_digest = pose_drivers.configuration(owner)
                 if driver_digest != self.driver_digest:
                     if self.native: self.native.reset()
                     self.driver_digest = driver_digest
+                self.drivers_pending = False
+            self.preview_inputs = inputs
             self.last_config_check = self.elapsed
         if not self.paused or self.animation_pose is None:
             frame = bpy.context.scene.frame_current_final
@@ -277,28 +330,38 @@ class Session:
         physical, status = {}, 0
         if self.native:
             # The game owns both V1 and V2 rule application and physics.
-            matrices, status = self.native.step(_packed(root),
-                [_packed(original[name], self.scale) for name in self.native.names], self.elapsed)
-            physical = {name: _unpacked(row, self.scale) for name, row in zip(self.native.names, matrices)}
+            names = self.native.names
+            if self.scale == 1.:
+                matrices, status = self.native.step(root, [original[name] for name in names],
+                                                    self.elapsed, matrices=True)
+                physical = dict(zip(names, matrices))
+            else:
+                matrices, status = self.native.step(_packed(root),
+                    [_packed(original[name], self.scale) for name in names], self.elapsed)
+                physical = {name: _unpacked(row, self.scale) for name, row in zip(names, matrices)}
             if self.use_pose_drivers and self.native.definition['rules']:
                 observed = {**original, **physical} if self.native.definition.get('poseVersion') == 2 else original
                 self.telemetry = {rule.target_bone: pose_drivers.rule_response(owner, rule, observed)
                                   for rule in owner.data.hd2pb_project.pose_drivers if rule.enabled}
         desired = {}
+        display_bones = self.display.pose.bones
         for bone in owner.data.bones:
             name = bone.name
-            if name in physical:
-                desired[name] = physical[name]
-            elif bone.parent:
-                parent = bone.parent.name
-                desired[name] = desired[parent] @ original[parent].inverted() @ original[name]
+            parent = bone.parent
+            target = physical.get(name)
+            if parent:
+                parent_name = parent.name
+                parent_pose = desired[parent_name]
+                if target is None:
+                    target = parent_pose @ original[parent_name].inverted() @ original[name]
+                basis = bone.convert_local_to_pose(target, bone.matrix_local, parent_matrix=parent_pose,
+                                                   parent_matrix_local=parent.matrix_local, invert=True)
             else:
-                desired[name] = original[name]
-            kwargs = {'invert': True}
-            if bone.parent:
-                kwargs.update(parent_matrix=desired[bone.parent.name], parent_matrix_local=bone.parent.matrix_local)
-            self.display.pose.bones[name].matrix_basis = bone.convert_local_to_pose(
-                desired[name], bone.matrix_local, **kwargs)
+                if target is None:
+                    target = original[name]
+                basis = bone.convert_local_to_pose(target, bone.matrix_local, invert=True)
+            desired[name] = target
+            display_bones[name].matrix_basis = basis
         display_root = root.copy()
         display_root.translation += self.offset
         self.display.matrix_world = display_root @ Matrix.Scale(self.scale, 4)
@@ -308,6 +371,7 @@ class Session:
         return status
 
     def close(self):
+        self.set_window_updates(False)
         self.animation_pose = self.animation_root = None
         if self.native:
             self.native.close()
@@ -391,6 +455,10 @@ def _timer():
         _cleanup_orphans()
     if _SESSION:
         try:
+            _SESSION.controller_lookups.clear()
+            _SESSION.checked_chain_pair = None
+            _SESSION.set_window_updates(
+                not _SESSION.paused or _SESSION.owner.data.hd2pb_project.motion_preview_pause_pose_only)
             _SESSION.step()
             if _SESSION.paused:
                 if _SESSION.owner.data.hd2pb_project.motion_preview_pause_pose_only:
@@ -550,7 +618,7 @@ class HD2PB_OT_motion_preview_import_sdk(Operator):
 
     @classmethod
     def poll(cls, context):
-        return ownership.project_owner(context) is not None
+        return ownership.project_owner(context, for_ui=True) is not None
 
     def invoke(self, context, _event):
         owner = ownership.project_owner(context)

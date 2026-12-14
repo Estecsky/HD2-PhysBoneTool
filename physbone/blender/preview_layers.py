@@ -11,7 +11,6 @@ DISPLAY_CATEGORIES = (
     (P.PREVIEW_NODE_LIMIT, "preview_xray_limits", True),
     (P.PREVIEW_CHAIN_CURVE, "preview_xray_chains", True),
     (P.PREVIEW_CHAIN_LINK, "preview_xray_chain_links", True),
-    (P.PREVIEW_LINK_COLLISION, "preview_xray_link_collisions", True),
     (P.PREVIEW_COLLIDER_SHAPE, "preview_xray_colliders", False),
 )
 _FIELDS = {kind: (field, default) for kind, field, default in DISPLAY_CATEGORIES}

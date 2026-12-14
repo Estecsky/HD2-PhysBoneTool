@@ -9,11 +9,11 @@ from . import ownership, preview, properties
 
 MASK_MAX = 0x7fffffff
 SHOW_FIELDS = ('preview_show_node_spheres', 'preview_show_nodes', 'preview_show_limits', 'preview_show_chains',
-               'preview_show_chain_links', 'preview_show_link_collisions', 'preview_show_colliders',
+               'preview_show_chain_links', 'preview_show_colliders',
                'preview_show_driver_limits')
 FOCUS_FIELDS = {'NODES': 'preview_show_nodes', 'LIMITS': 'preview_show_limits',
                 'COLLIDERS': 'preview_show_colliders'}
-MASK_TYPES = {'PROFILE', 'CHAIN', 'NODE', 'COLLIDER', 'LINK_COLLISION'}
+MASK_TYPES = {'PROFILE', 'CHAIN', 'NODE', 'COLLIDER'}
 
 
 def parse_mask(text):
@@ -37,7 +37,7 @@ def mask_result(original, operand, operation, minimum=0):
     elif operation == 'REMOVE': result = original & (MASK_MAX ^ operand)
     else: raise ValueError('未知掩码编辑方式')
     if result < minimum:
-        raise ValueError('该字段不能为 0；所属组和链间碰撞允许组必须至少选一组')
+        raise ValueError('所属组必须至少选一组')
     return result
 
 
@@ -87,8 +87,8 @@ def _rows(snapshot, scope):
     raise ValueError('未知编辑范围')
 
 
-def _minimum(kind, field):
-    return 1 if field == 'group_mask' or kind == 'LINK_COLLISION' else 0
+def _minimum(field):
+    return 1 if field == 'group_mask' else 0
 
 
 def _planned(snapshot, scope, field, operand, operation, enable_override):
@@ -101,7 +101,7 @@ def _planned(snapshot, scope, field, operand, operation, enable_override):
         if inherited and not enable_override:
             raise ValueError('包含继承骨链过滤的节点；请明确勾选“为继承节点启用独立过滤”')
         values = dict(row['effective'] if inherited else row['values'])
-        values[field] = mask_result(values[field], operand, operation, _minimum(kind, field))
+        values[field] = mask_result(values[field], operand, operation, _minimum(field))
         result.append((row, values, inherited))
     if not result: raise ValueError('没有可编辑的目标')
     return result
@@ -210,7 +210,7 @@ class HD2PB_OT_edit_collision_mask(Operator):
             layout.label(text=f'0x{value:08X}  /  {value:031b}')
             plan = _planned(snapshot, self.scope, self.field_name, value, self.operation, self.enable_override)
             layout.label(text=f'确认后原子更新 {len(plan)} 个实体；取消不修改参数')
-            if _minimum(snapshot['kind'], self.field_name):
+            if _minimum(self.field_name):
                 layout.label(text='此字段最终值不可为 0', icon='INFO')
             else:
                 layout.label(text='允许组为 0 只关闭相应碰撞；弹簧、重力及角限仍运行', icon='INFO')
@@ -277,6 +277,8 @@ class HD2PB_OT_preview_focus(Operator):
                 if not saved: raise ValueError('当前项目没有待恢复的专注显示快照')
                 target = json.loads(saved)
                 fields = target.get('fields', {})
+                if isinstance(fields, dict):
+                    fields.pop('preview_show_link_collisions', None)
                 optional_defaults = {'preview_show_node_spheres': True, 'preview_show_driver_limits': False}
                 if (isinstance(fields, dict) and set(SHOW_FIELDS) - set(optional_defaults) <= set(fields)
                         and set(fields) <= set(SHOW_FIELDS)):
