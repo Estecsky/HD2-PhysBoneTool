@@ -49,7 +49,7 @@ print=function(message)
     io.stderr:write(message,"\n")
 end
 local physics=dofile("solver.lua")
-assert(physics.version=="0.3.7.22","unexpected IAS physics version")
+assert(physics.version=="0.3.7.24","unexpected IAS physics version")
 -- Blender owns the preview UI. Keep the game's module lifecycle and supply
 -- the two panel hooks used by the base package.
 package.preload["mods/lc/ias_appearance/panel"] = function()

@@ -1,18 +1,19 @@
 {
-  "release": "IAS 2.1",
-  "package_sha256": "061e845d38a7c8baf7c39aebeeff4d4ba68e482dd3abee2a618f0cc8b08a75fc",
+  "release": "IAS 2.1.1",
+  "package_sha256": "f90d706aa7dae80b1dcdbb8dfd12f97c988eebf84553e65883e686f3d400eec2",
   "resources": {
     "HD2ContactPhysics.lua": {
       "id": "fa6db91342370a87",
-      "sha256": "96bbdec843b77daf8ecfca78ae8fccb00b6570b260daf3441ea76100b53560ca"
+      "sha256": "16b32ac49e605c8032c9e13be8e2eb2c03b42d20a7642cda593a98b3aa35af30"
     },
     "HD2ContactRuntime.lua": {
       "id": "1c834d1b219517ad",
-      "sha256": "ecc337dc3c574a885de8d92a0c644ab464ecb8753fb5f48a1476eeb201a92659"
+      "sha256": "c93f2dfa4063d17852146a5bcbe540aa7999ca8dd9a4b1e6f97acb9824274e0b"
     }
   },
   "link_solver": {
     "passes": 2,
     "plane_passes": 2
-  }
+  },
+  "ias_reference_commit": "9234a2374a1979cae8a53ef7f6c3e281b89296b5"
 }

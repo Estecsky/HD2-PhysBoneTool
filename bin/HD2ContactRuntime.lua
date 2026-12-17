@@ -141,12 +141,16 @@ function M.closest(a, b, col, ra, rb)
     if u2 > tiny2 then
         v0 = (px*ux + py*uy + pz*uz)/u2
         vd = (dx*ux + dy*uy + dz*uz)/u2
-        if vd ~= 0 then
+        -- Most cloth edges project wholly onto one cap or the interior.
+        -- Only a boundary crossing needs interval cuts and divisions.
+        local v1=v0+vd
+        if (v0<0 and v1>0) or (v1<0 and v0>0) or
+           (v0<1 and v1>1) or (v1<1 and v0>1) then
             cut1, cut2 = clamp(-v0/vd, 0, 1), clamp((1-v0)/vd, 0, 1)
             if cut1 > cut2 then cut1, cut2 = cut2, cut1 end
         end
     end
-    local t, v, nx, ny, nz, gap = 0, 0, 0, 0, 0, math.huge
+    local t, v, nx, ny, nz, gap, distance = 0, 0, 0, 0, 0, math.huge, 0
     local dr, lo = rb-ra, 0
     for part = 1, 3 do
         local hi = part == 1 and cut1 or (part == 2 and cut2 or 1)
@@ -164,15 +168,14 @@ function M.closest(a, b, col, ra, rb)
             local dist = sqrt(x*x+y*y+z*z)
             local g = dist - (ra + dr*s) - col[8]
             if g < gap then
-                t, v, nx, ny, nz, gap = s, body, x, y, z, g
+                t, v, nx, ny, nz, gap, distance = s, body, x, y, z, g, dist
             end
         end
         if hi == 1 then break end
         lo = hi
     end
-    local n2 = nx*nx + ny*ny + nz*nz
-    if n2 > tiny2 then
-        local inv = 1/sqrt(n2)
+    if distance > 1e-12 then
+        local inv = 1/distance
         return t, v, nx*inv, ny*inv, nz*inv, gap
     end
     nx, ny, nz = degenerate_normal(dx, dy, dz, ux, uy, uz)
@@ -403,7 +406,9 @@ local function find_linear(a,b,an,bn,c,cn,ra,rb)
     local radius=cn[8]
     -- Reuse endpoint velocities through grazing contacts; a sweep can need
     -- several conservative advances before the separating normal converges.
-    local uniformCapsule=capsule and ra==rb
+    -- A sphere is a zero-axis capsule. Keep both uniform-radius sweeps in
+    -- scalar coordinates. Only tapered edges need the general interpolator.
+    local uniform=ra==rb
     local startAX,startAY,startAZ,deltaAX,deltaAY,deltaAZ,startBX,startBY,startBZ,deltaBX,deltaBY,deltaBZ
     local startBodyX,startBodyY,startBodyZ,deltaBodyX,deltaBodyY,deltaBodyZ,startAxisX,startAxisY,startAxisZ,deltaAxisX,deltaAxisY,deltaAxisZ
     local startRadius,deltaRadius
@@ -425,22 +430,29 @@ local function find_linear(a,b,an,bn,c,cn,ra,rb)
         time = next_time
         local oldx, oldy, oldz = nx, ny, nz
         local sampleRadius
-        if uniformCapsule then
+        if uniform then
             if not startAX then
                 startAX,startAY,startAZ=a[1],a[2],a[3]
                 deltaAX,deltaAY,deltaAZ=an[1]-startAX,an[2]-startAY,an[3]-startAZ
-                startBX,startBY,startBZ=b[1],b[2],b[3]
-                deltaBX,deltaBY,deltaBZ=bn[1]-startBX,bn[2]-startBY,bn[3]-startBZ
+                if a~=b or edge then
+                    startBX,startBY,startBZ=b[1],b[2],b[3]
+                    deltaBX,deltaBY,deltaBZ=bn[1]-startBX,bn[2]-startBY,bn[3]-startBZ
+                end
                 startBodyX,startBodyY,startBodyZ=c[1],c[2],c[3]
                 deltaBodyX,deltaBodyY,deltaBodyZ=cn[1]-startBodyX,cn[2]-startBodyY,cn[3]-startBodyZ
-                startAxisX,startAxisY,startAxisZ=c[4],c[5],c[6]
-                deltaAxisX,deltaAxisY,deltaAxisZ=ux-startAxisX,uy-startAxisY,uz-startAxisZ
+                if capsule then
+                    startAxisX,startAxisY,startAxisZ=c[4],c[5],c[6]
+                    deltaAxisX,deltaAxisY,deltaAxisZ=ux-startAxisX,uy-startAxisY,uz-startAxisZ
+                end
                 startRadius,deltaRadius=c[8],radius-c[8]
             end
             local x,y,z=startAX+deltaAX*time,startAY+deltaAY*time,startAZ+deltaAZ*time
             local px,py,pz=x-(startBodyX+deltaBodyX*time),y-(startBodyY+deltaBodyY*time),z-(startBodyZ+deltaBodyZ*time)
-            local lx,ly,lz=startAxisX+deltaAxisX*time,startAxisY+deltaAxisY*time,startAxisZ+deltaAxisZ*time
-            local axis2=lx*lx+ly*ly+lz*lz
+            local lx,ly,lz,axis2=0,0,0,0
+            if capsule then
+                lx,ly,lz=startAxisX+deltaAxisX*time,startAxisY+deltaAxisY*time,startAxisZ+deltaAxisZ*time
+                axis2=lx*lx+ly*ly+lz*lz
+            end
             sampleRadius=startRadius+deltaRadius*time
             if a==b and not edge then
                 s,v,nx,ny,nz,gap=closestPoint(px,py,pz,lx,ly,lz,axis2,ra,sampleRadius)
@@ -556,7 +568,7 @@ local function updateColliderBounds(profile,n,box)
     end
 end
 
-local function collider_points(profile,poses,fixed,historyOnly)
+local function collider_points(profile,poses,fixed,historyOnly,shared)
     local previous=profile.previousPose
     profile.sweepStart=previous
     if fixed and fixed.sweepStart==previous then
@@ -586,15 +598,31 @@ local function collider_points(profile,poses,fixed,historyOnly)
     -- After that both capsule buffers describe the same stationary sample.
     profile.stationary=same
     profile.oldCols,profile.cols=profile.cols,profile.oldCols
+    -- Only the live input can share an animated body across independent
+    -- readers. A fractional step and the previous endpoint have private poses.
+    local state=profile.sampleState
+    local cache
+    if not historyOnly and state and state.frameSample==poses then
+        shared=state.sampledCols
+        cache=state.frameBodies
+    end
+    local map=shared and profile.def.sharedCols
     for _,n in ipairs(profile.colliders) do
         local s=profile.def.cols[n]
         local c=profile.cols[n]
-        c[1],c[2],c[3]=point(poses[s[1]],s[3],s[4],s[5])
+        local source=cache and cache[n] or map and shared[map[n]]
+        if source then
+            c[1],c[2],c[3]=source[1],source[2],source[3]
+        else
+            c[1],c[2],c[3]=point(poses[s[1]],s[3],s[4],s[5])
+        end
         c[8]=s[9];c[9]=s[10];c.inside=s[11]
         if c[9]==2 then
-            c[4],c[5],c[6]=direction(rotate(poses[s[1]],s[6],s[7],s[8]))
+            if source then c[4],c[5],c[6]=source[4],source[5],source[6]
+            else c[4],c[5],c[6]=direction(rotate(poses[s[1]],s[6],s[7],s[8])) end
         else
             if c[9]==0 then c[4],c[5],c[6]=0,0,0
+            elseif source then c[4],c[5],c[6]=source[4],source[5],source[6]
             else
                 local bx,by,bz=point(poses[s[2]],s[6],s[7],s[8])
                 c[4],c[5],c[6]=bx-c[1],by-c[2],bz-c[3]
@@ -602,7 +630,7 @@ local function collider_points(profile,poses,fixed,historyOnly)
             if c.inside then
                 local len=c[4]^2+c[5]^2+c[6]^2
                 c[7]=len>1e-12 and 1/len or 0
-            else
+            elseif not profile.swingBodies or profile.swingBodies[n] then
                 Contacts.prepare(profile.previousPose,poses,s,profile.oldCols[n],c)
                 c.rootX=nil
                 local pieces=c.arcSamples and #c.arcSamples+1 or 1
@@ -611,6 +639,7 @@ local function collider_points(profile,poses,fixed,historyOnly)
                 if not historyOnly then updateColliderBounds(profile,n,c.bounds) end
             end
         end
+        if cache and not source then cache[n]=c end
     end
     profile.previousPose=poses
 end
@@ -745,7 +774,8 @@ local function bindLinks(p)
                     for i=start,#ch.j do
                         local j=i<#ch.j and i+1 or i-1
                         frames[#frames+1]={chains[ci][i],chains[ci][j],across[i],across[j],
-                            ch.j[i][1][1],ch.j[j][1][1],other[i][1][1],other[j][1][1],reverse=i==#ch.j and i>start}
+                            ch.j[i][1][1],ch.j[j][1][1],other[i][1][1],other[j][1][1],
+                            states=chains[ci],tip=i==#ch.j,swingRoot=ch.root_swing,reverse=i==#ch.j and i>start}
                     end
                 end
             end
@@ -912,6 +942,46 @@ local function hasSpan(a,b)
     return x*x+y*y+z*z>1e-14
 end
 
+-- A vanishing transverse axis leaves the twist undefined only for this
+-- joint. Use its ordinary swing, retaining every other published row.
+local function publishStripSwing(p,row,poses,out)
+    local a,b=row[1],row[2]
+    local states=row.states
+    local contact=not p.refits
+    local frames=contact and (states.garmentFrames or states.branch) or poses
+    local src=frames[row[5]]
+    if row.tip and not row.swingRoot and not (contact and states.garmentFrames) then
+        out[4],out[5],out[6],out[7]=src[4],src[5],src[6],src[7]
+        return
+    end
+    local ax,ay,az
+    if contact then
+        -- Contact axes are stored on the child, including the incoming
+        -- edge used by the tip of a guided chain.
+        if row.tip then a,b=b,a end
+        local f=b.animation or b
+        ax,ay,az=f.ux,f.uy,f.uz
+    else
+        local target=poses[row[6]]
+        ax,ay,az=direction(target[1]-src[1],target[2]-src[2],target[3]-src[3],0,0,1)
+    end
+    local x,y,z=direction(b[1]-a[1],b[2]-a[2],b[3]-a[3],ax,ay,az)
+    local i,j,k,w=swing(ax,ay,az,x,y,z)
+    multiply(out,i,j,k,w,src)
+end
+
+-- A provisional offset frame is valid only within its current fit, before
+-- the next set of targets. A tiny final correction may leave some rows
+-- unchanged and move others, including interpolated width samples.
+local function sameStripRow(row,prior)
+    for i=1,4 do
+        local k=row[i]
+        local j=i*3
+        if prior[j-2]~=k[1] or prior[j-1]~=k[2] or prior[j]~=k[3] then return false end
+    end
+    return true
+end
+
 local function stripFrames(p,poses,over,publish,selection)
     local rows=selection or p.stripRows
     if not rows then return end
@@ -921,13 +991,23 @@ local function stripFrames(p,poses,over,publish,selection)
     local q=p.stripRotation
     if not q then q={0,0,0};p.stripRotation=q end
     local reusable=false
+    local capture=selection and not p.compact
+    local reuse=p.provisional and not selection
     for n=1,#rows do
         local row=rows[n]
         local src=poses[row[5]]
         -- The tip reverses both tangents of the previous frame. Swing
         -- and signed twist give the same rotation unless a direction
         -- collapses, is antiparallel or is on the atan2 branch cut.
-        if row.reverse and reusable and not selection and
+        local prior=row.provisional
+        if capture and prior then prior.valid=false end
+        if reuse and prior and prior.valid and sameStripRow(row,prior) then
+            local out,point=over[row[5]],row[1]
+            if publish then out[1],out[2],out[3]=point[1],point[2],point[3] end
+            out[4],out[5],out[6],out[7]=prior.i,prior.j,prior.k,prior.w
+            q[4],q[5],q[6],q[7]=prior.x,prior.y,prior.z,prior.r
+            reusable=prior.reversible
+        elseif row.reverse and reusable and not selection and
             hasSpan(src,poses[row[6]]) and hasSpan(row[1],row[2]) then
             local out=over[row[5]]
             if publish then
@@ -947,9 +1027,9 @@ local function stripFrames(p,poses,over,publish,selection)
             end
             local sx,sy,sz,vx,vy,vz=stripAxes(row[1],row[2],row[3],row[4],rx,ry,rz)
             if publish then
-                if not (ux and vx) then return false end
                 local out,point=over[row[5]],row[1]
                 out[1],out[2],out[3]=point[1],point[2],point[3]
+                if not (ux and vx) then publishStripSwing(p,row,poses,out) end
             end
             reusable=false
             if ux and vx then
@@ -961,10 +1041,24 @@ local function stripFrames(p,poses,over,publish,selection)
                 reusable=q[7]~=0 and (twist~=0 or cosine>0)
                 local sine=math.sin(half)
                 multiply(q,sx*sine,sy*sine,sz*sine,math.cos(half),q)
-                multiply(over[row[5]],q[4],q[5],q[6],q[7],src)
+                local out=over[row[5]]
+                multiply(out,q[4],q[5],q[6],q[7],src)
+                if capture then
+                    prior=prior or {}
+                    row.provisional=prior
+                    for i=1,4 do
+                        local k=row[i]
+                        local j=i*3
+                        prior[j-2],prior[j-1],prior[j]=k[1],k[2],k[3]
+                    end
+                    prior.i,prior.j,prior.k,prior.w=out[4],out[5],out[6],out[7]
+                    prior.x,prior.y,prior.z,prior.r=q[4],q[5],q[6],q[7]
+                    prior.valid,prior.reversible=true,reusable
+                end
             end
         end
     end
+    if capture then p.provisional=true end
     return true
 end
 
@@ -1052,6 +1146,219 @@ local function linkComponents(p)
     return groups,byChain,owner
 end
 
+-- Split clocks only at a complete pose boundary. The constraint graph
+-- already includes attachments, shared particles and capsule targets. Add
+-- the hierarchy, driver and animated collider reads before assigning any
+-- history. Two readers of the same external animation stay independent.
+local function poseViews(def,split,ordinary,unit)
+    local _,byChain,owner=linkComponents({def=def})
+    local function root(a)
+        while a and a.parent do
+            a.parent=a.parent.parent or a.parent
+            a=a.parent
+        end
+        return a
+    end
+    local function join(a,b)
+        a,b=root(a),root(b)
+        if a and b and a~=b then b.parent=a end
+    end
+    local nodes,rules,reads={},{},{}
+    local function read(group,id)
+        if nodes[id] then
+            join(group,nodes[id])
+        else
+            local list=reads[group] or {}
+            list[id]=true
+            reads[group]=list
+        end
+    end
+    for _,b in ipairs(def.localBones) do nodes[b[1]]={} end
+    for id,index in pairs(owner) do
+        if split and not nodes[id] then return end
+        join(byChain[index],nodes[id])
+        nodes[id]=byChain[index]
+    end
+    for i,rule in ipairs(def.rules) do
+        local target=nodes[rule.target] or {}
+        rules[i]=target
+        for _,pair in ipairs(rule.inputs) do
+            read(target,pair[1])
+            read(target,pair[2])
+        end
+    end
+    for _,b in ipairs(def.localBones) do
+        read(nodes[b[1]],b[2])
+        join(nodes[b[1]],rules[b[5]])
+    end
+    local function mount(group,index)
+        local c=def.cols[index]
+        read(group,c[1])
+        read(group,c[2])
+    end
+    for i,ch in ipairs(def.chains) do
+        local group=byChain[i]
+        for _,j in ipairs(ch.j) do
+            read(group,j[1][1])
+            for _,index in ipairs(j[7]) do mount(group,index) end
+        end
+    end
+    for _,entry in ipairs(def.dynamic or {}) do
+        local group=nodes[def.cols[entry[1]][1]]
+        if entry[4] then read(group,entry[4][1]) end
+        for _,index in ipairs(entry[3] or {}) do mount(group,index) end
+    end
+    -- A native intermediate may hide a dependency on a posed bone. Resolve
+    -- it once at V2 binding, before partitioning drops the other view's rules.
+    if unit and #def.rules>0 and U.scene_graph_parent then
+        local parents,visited={},{}
+        for group,list in pairs(reads) do
+            for id in pairs(list) do
+                local n=id
+                while n>0 and not nodes[n] and visited[n]~=group do
+                    visited[n]=group
+                    if parents[n]==nil then
+                        local ok,parent=pcall(U.scene_graph_parent,unit,n)
+                        if not ok or type(parent)~="number" or parent<1 or parent>def.count
+                            or parent~=math.floor(parent) then parent=0 end
+                        parents[n]=parent
+                    end
+                    n=parents[n]
+                end
+                if nodes[n] then join(group,nodes[n]) end
+            end
+        end
+    end
+    -- Use the same dependencies for the initial ordinary/contact split
+    -- and for the per-component clocks inside the contact solver.
+    local free,swept,views={},{},{}
+    for _,link in ipairs(def.links or {}) do root(byChain[link[1]]).linked=true end
+    for _,entry in ipairs(def.dynamic or {}) do
+        root(nodes[def.cols[entry[1]][1]]).dynamic=true
+    end
+    if split then
+        for i,ch in ipairs(def.chains) do
+            if (ch.segment_count or 0)>0 then root(byChain[i]).swept=true end
+        end
+        for _,i in ipairs(def.tailRecovery or {}) do
+            local group=root(byChain[i])
+            if group and group.dynamic and not group.linked then group.swept=true end
+        end
+        for _,entry in ipairs(def.dynamic or {}) do
+            local shape=def.cols[entry[1]]
+            if M.sweptBar(entry,shape) then root(nodes[shape[1]]).swept=true end
+        end
+        local count=0
+        for _,group in ipairs(byChain) do
+            if root(group).swept then count=count+1 end
+        end
+        if count==0 or count==#byChain then return end
+    else
+        -- A batch of free chains can share a reset only when it reads
+        -- the same animated root. A multi-root dependency owns its clock.
+        local parents={}
+        if ordinary then
+            for _,b in ipairs(def.localBones) do
+                if not b[5] and not b[7] then parents[b[1]]=parents[b[2]] or b[2] end
+            end
+        end
+        for i,ch in ipairs(def.chains) do
+            local group=root(byChain[i])
+            local id=ch.j[1][1][1]
+            if not ordinary then
+                for _,joint in ipairs(ch.j) do
+                    if #joint[7]>0 then group.masked=true;break end
+                end
+            end
+            if ordinary and ch.root_swing then id=parents[id] or id end
+            if group.anchor and group.anchor~=id then group.multiRoot=true end
+            group.anchor=id
+        end
+    end
+    local function view(group)
+        local key=root(group)
+        if split then key=key.swept and swept or free
+        -- Ordinary components share only the root sample and clock. Their
+        -- independent plans live in bindParts. A swept leg can veto tick
+        -- borrowing, so keep that guard private to its contact component.
+        elseif not key.multiRoot and (ordinary or not (key.linked or key.dynamic or key.masked)) then
+            if key.anchor then
+                free[key.anchor]=free[key.anchor] or {}
+                key=free[key.anchor]
+            else
+                key=free
+            end
+        end
+        if not key.view then
+            key.view={count=def.count,chains={},localBones={},rules={},sources={},cols=def.cols,guards=def.guards,
+                      fixed_dt=def.fixed_dt,poseVersion=def.poseVersion,contactSubset=not split,
+                      sharedCols=def.sharedCols}
+            views[#views+1]=key.view
+        end
+        return key.view
+    end
+    local function copy(row)
+        local out={}
+        for k,v in pairs(row) do out[k]=v end
+        return out
+    end
+    local function append(part,name,value)
+        local list=part[name] or {}
+        list[#list+1]=value
+        part[name]=list
+        return #list
+    end
+    local index,ruleIndex={},{}
+    for i,ch in ipairs(def.chains) do
+        local part=view(byChain[i])
+        index[i]=append(part,"chains",ch)
+        if (ch.segment_count or 0)>0 then part.contactSolver=true end
+        if byChain[i].nested then part.nested=true end
+    end
+    for _,i in ipairs(def.poseChainOrder or {}) do append(view(byChain[i]),"poseChainOrder",index[i]) end
+    for _,i in ipairs(def.tailRecovery or {}) do
+        local group=root(byChain[i])
+        if group and group.dynamic and not group.linked then
+            append(view(group),"tailRecovery",index[i])
+        end
+    end
+    for _,link in ipairs(def.links or {}) do
+        local row=copy(link)
+        row[1],row[2]=index[link[1]],index[link[2]]
+        append(view(byChain[link[1]]),"links",row)
+    end
+    for _,entry in ipairs(def.dynamic or {}) do
+        append(view(nodes[def.cols[entry[1]][1]]),"dynamic",entry)
+    end
+    for i,rule in ipairs(def.rules) do ruleIndex[i]=append(view(rules[i]),"rules",rule) end
+    for _,bone in ipairs(def.localBones) do
+        local row=bone
+        if bone[5] then
+            row=copy(bone)
+            row[5]=ruleIndex[bone[5]]
+        end
+        append(view(nodes[bone[1]]),"localBones",row)
+    end
+    if #views<2 then return end
+    -- Preserve source order and never borrow a pruned, stale sample from
+    -- a neighbouring view after its first-frame stream bindings change.
+    for group,list in pairs(reads) do
+        local required=view(group).sources
+        for id in pairs(list) do required[id]=true end
+    end
+    for _,part in ipairs(views) do
+        local required=part.sources
+        part.sources={}
+        for _,id in ipairs(def.sources) do
+            if required[id] or (nodes[id] and view(nodes[id])==part) then
+                part.sources[#part.sources+1]=id
+            end
+        end
+    end
+    if split then return free.view,swept.view end
+    return views
+end
+
 local function capsuleContacts(p,a,b,radius,ownerA,ownerB,hits)
     local residual=0
     for _,node in ipairs(hits) do
@@ -1086,13 +1393,6 @@ local function bindDynamic(p)
     for _,ch in ipairs(p.order) do
         if ch.attach then p.dynamicOnly=false end
     end
-    local selected={}
-    if p.display and p.dynamicOnly then
-        for _,index in ipairs(p.def.tailRecovery or {}) do
-            local states=p.authoredChains[index]
-            if states then selected[states]=true end
-        end
-    end
     p.fastBody=p.dynamicOnly
     p.dynamicPoints={}
     for _,states in ipairs(p.chains) do
@@ -1112,20 +1412,28 @@ local function bindDynamic(p)
         -- Pick a broad phase per primitive, independently of strip gains and
         -- iteration limits. Short masks cost less to scan than to maintain a
         -- neighbourhood. A plane or an enclosing volume always needs all hits.
-        bar.scan=(#entry[2]<=10 or c[10]==2 or c[11]) and #bar.bodies<=3
-        bar.atJoints=c[10]~=2 and c[3]==0 and c[4]==0 and c[5]==0 and
-            (c[10]==0 or c[6]==0 and c[7]==0 and c[8]==0)
+        -- Select particle and body masks separately. A long body list must
+        -- not allocate watchers for a plane or a short list of particles.
+        bar.scanHits=#entry[2]<=16 or c[10]==2 or c[11]
+        bar.scanBodies=#bar.bodies<=3
+        bar.scan=bar.scanHits and bar.scanBodies
+        bar.outerMask=bar.scanHits and c[10]~=2 and not c[11]
+        bar.offsetA=c[3]~=0 or c[4]~=0 or c[5]~=0
+        bar.rotateA=bar.offsetA or c[10]==2
+        bar.rotateB=c[10]==1 and (c[6]~=0 or c[7]~=0 or c[8]~=0)
+        bar.atJoints=not (bar.rotateA or bar.rotateB)
         if not bar.atJoints then
             p.dynamicRotation=true
             local function requireFrame(owner)
                 local chain=owner.dynamicChain
+                owner.rotationReaders=(owner.rotationReaders or 0)+1
                 chain.groupFrames=chain.groupFrames or {}
                 chain.groupFrames[owner.dynamicIndex]=true
             end
-            if c[3]~=0 or c[4]~=0 or c[5]~=0 or c[10]==2 then requireFrame(bar.ownerA) end
-            if c[10]==1 and (c[6]~=0 or c[7]~=0 or c[8]~=0) then requireFrame(bar.ownerB) end
+            if bar.rotateA then requireFrame(bar.ownerA) end
+            if bar.rotateB then requireFrame(bar.ownerB) end
         end
-        if #bar.hits>0 or #entry[2]>0 then p.fastBody=false end
+        if #entry[2]>0 then p.fastBody=false end
         -- Bars with identical ordered targets share the two sets of body
         -- bounds for this step. Shape buffers may swap at each new sample.
         local key=table.concat(bar.bodies,",")
@@ -1136,11 +1444,18 @@ local function bindDynamic(p)
         end
         bar.bodyMask=mask
         bar.bodyBox,bar.localBodies={},{}
+        if c[11] and c[10]==0 and bar.ownerA==bar.ownerB and not bar.ownerA.pinned and
+           (p.dynamicOnly or p.def.links and #entry[2]==1 and #bar.bodies==0 and bar.ownerA.dynamicIndex>1) then
+            bar.containment={}
+        end
         for _,node in ipairs(entry[2]) do
             local point=p.nodes[node]
             bar.hits[#bar.hits+1]=point
             bar.radii[#bar.hits]=c[11] and max(0,c[9]-point.radius) or c[9]+point.radius
-            if bar.scan then
+            if bar.containment and not point.state.pinned and point.state.dynamicChain~=bar.ownerA.dynamicChain then
+                bar.containment[#bar.hits]={}
+            end
+            if bar.scanHits then
                 bar.nearby[#bar.hits]=#bar.hits
             else
                 local k=point.state
@@ -1151,9 +1466,10 @@ local function bindDynamic(p)
                 k.watch[#k.watch+1]=bar
             end
         end
-        local target=#bar.bodies==1 and p.def.cols[bar.bodies[1]]
-        bar.relax=p.dynamicOnly and (selected[bar.ownerA.dynamicChain] or selected[bar.ownerB.dynamicChain]) and c[10]==1 and not bar.atJoints and
-                  bar.ownerA~=bar.ownerB and #bar.hits==0 and target and target[10]~=2 and not target[11]
+        bar.isolatedSphere=bar.containment and bar.containment[1] and #bar.hits==1 and
+                           #bar.bodies==0 and not bar.atJoints
+        bar.paired=#bar.hits==0 and #bar.bodies>1 and c[10]==1 and bar.atJoints and not bar.facing and
+                   not bar.ownerA.pinned and not bar.ownerB.pinned and bar.ownerA.dynamicChain~=bar.ownerB.dynamicChain
         bar.witnesses={}
         for _,index in ipairs(bar.bodies) do
             bar.witnesses[index]={}
@@ -1178,13 +1494,21 @@ local function dynamicEndpoints(bar,over,a,b)
         b[1],b[2],b[3]=ownerB[1],ownerB[2],ownerB[3]
         return
     end
-    local x,y,z=rotate(over[c[1]],c[3],c[4],c[5])
-    a[1],a[2],a[3]=ownerA[1]+x,ownerA[2]+y,ownerA[3]+z
+    if bar.offsetA then
+        local x,y,z=rotate(over[c[1]],c[3],c[4],c[5])
+        a[1],a[2],a[3]=ownerA[1]+x,ownerA[2]+y,ownerA[3]+z
+    else
+        a[1],a[2],a[3]=ownerA[1],ownerA[2],ownerA[3]
+    end
     if c[10]==0 then
         b[1],b[2],b[3]=a[1],a[2],a[3]
     elseif c[10]==1 then
-        x,y,z=rotate(over[c[2]],c[6],c[7],c[8])
-        b[1],b[2],b[3]=ownerB[1]+x,ownerB[2]+y,ownerB[3]+z
+        if bar.rotateB then
+            local x,y,z=rotate(over[c[2]],c[6],c[7],c[8])
+            b[1],b[2],b[3]=ownerB[1]+x,ownerB[2]+y,ownerB[3]+z
+        else
+            b[1],b[2],b[3]=ownerB[1],ownerB[2],ownerB[3]
+        end
     else
         b[1],b[2],b[3]=rotate(over[c[1]],c[6],c[7],c[8])
     end
@@ -1231,22 +1555,23 @@ local function dynamicNear(bar,sweep)
     local r=bar.shape[9]
     lx,ly,lz=box[1]-r,box[2]-r,box[3]-r
     hx,hy,hz=box[4]+r,box[5]+r,box[6]+r
-    if rebuild or bar.stale then
+    if not bar.scanHits and (rebuild or bar.stale) then
         bar.stale=nil
         bar.setVersion=bar.setVersion+1
         local near=bar.nearby
-        local all=bar.shape[10]==2 or bar.shape[11]
         local count=0
         for i,point in ipairs(bar.hits) do
             local k,margin=point.state,point.radius+.015
-            if all or (k.bz>=lz-margin and k.bz<=hz+margin and k.bx>=lx-margin and k.bx<=hx+margin and
-                        k.by>=ly-margin and k.by<=hy+margin) then
+            if k.bz>=lz-margin and k.bz<=hz+margin and k.bx>=lx-margin and k.bx<=hx+margin and
+               k.by>=ly-margin and k.by<=hy+margin then
                 count=count+1;near[count]=i;bar.included[k]=bar.setVersion
             end
         end
         for i=count+1,#near do near[i]=nil end
     end
-    if rebuild or bar.bodyGeneration~=p.generation then
+    if bar.scanBodies then
+        bar.bodyGeneration=p.generation
+    elseif rebuild or bar.bodyGeneration~=p.generation then
         bar.bodyGeneration=p.generation
         local near=bar.nearBodies
         local count=0
@@ -1263,9 +1588,9 @@ local function translateNode(s,x,y,z,p)
     s[1],s[2],s[3]=s[1]+x,s[2]+y,s[3]+z
     s.revision=s.revision+1
     local chain=s.dynamicChain
-    if chain.tailSite and s.dynamicIndex>=#chain-2 then
-        chain.tailTouched=true
-        if p.tailClock and x*x+y*y+z*z>1e-14 then chain.lastTailContact=p.tailClock end
+    if chain.tailSite and s.dynamicIndex>=#chain-2 and p.tailClock and x*x+y*y+z*z>1e-14 then
+        chain.lastTailContact=p.tailClock
+        chain.tailSite.fade=1
     end
     chain.dynamicDirty=min(chain.dynamicDirty or s.dynamicIndex,s.dynamicIndex)
     if s.watch and not p.projectingStrips then updateDynamicPoint(p,s) end
@@ -1293,9 +1618,9 @@ end
 local function moveOwner(bar,s,endPoint,weight,nx,ny,nz,amount,arc)
     if weight<=0 then return 0 end
     local x,y,z=s[1],s[2],s[3]
-    if arc then
+    if arc and s.dynamicIndex>1 then
         local parent=s.dynamicChain[s.dynamicIndex-1]
-        if bar.atJoints and bar.ownerA.dynamicChain~=bar.ownerB.dynamicChain then
+        if bar.p.dynamicOnly and bar.atJoints and bar.ownerA.dynamicChain~=bar.ownerB.dynamicChain then
             local height=(s[1]-parent[1])*nx+(s[2]-parent[2])*ny+(s[3]-parent[3])*nz
             local missing=height+weight*amount-(s.animation or s).length
             if missing>1e-7 and s.dynamicIndex>2 then
@@ -1333,9 +1658,24 @@ local function moveOwner(bar,s,endPoint,weight,nx,ny,nz,amount,arc)
     return delta*weight
 end
 
+-- Fit the receiver to the intersection of its sphere of reach and the
+-- contact plane now. Its length refit would otherwise undo normal motion
+-- and require another visit to the bridge. Roots have no incoming edge.
+local function pushReceiver(bar,s,nx,ny,nz,amount,fitPair)
+    if (bar.relaxBridge or fitPair) and s.dynamicIndex>1 and (s.animation or s).length then
+        local x,y,z=s[1],s[2],s[3]
+        pushEdge(s.dynamicChain[s.dynamicIndex-1],s,1,nx,ny,nz,amount,false)
+        local dx,dy,dz=s[1]-x,s[2]-y,s[3]-z
+        s[1],s[2],s[3]=x,y,z
+        translateNode(s,dx,dy,dz,bar.p)
+    else
+        translateNode(s,nx*amount,ny*amount,nz*amount,bar.p)
+    end
+end
+
 -- The segment Jacobian distributes the correction by the actual contact
 -- parameter. A capsule rigidly attached to one joint has just one owner.
-local function pushDynamic(bar,t,nx,ny,nz,depth,target)
+local function pushDynamic(bar,t,nx,ny,nz,depth,target,fitPair)
     if depth<=1e-7 then return 0 end
     local a,b=bar.a,bar.b
     local first,second=bar.ownerA,bar.ownerB
@@ -1354,8 +1694,8 @@ local function pushDynamic(bar,t,nx,ny,nz,depth,target)
         if wa>0 then amount=min(amount,(first.animation or first).length/wa) end
         if wb>0 then amount=min(amount,(second.animation or second).length/wb) end
     end
-    if target then translateNode(target,-nx*amount,-ny*amount,-nz*amount,bar.p) end
-    local arc=not target and bar.p.dynamicOnly
+    if target then pushReceiver(bar,target,-nx,-ny,-nz,amount,fitPair) end
+    local arc=fitPair or not target and (bar.p.dynamicOnly or bar.relaxBridge or bar.paired)
     local beforeX,beforeY,beforeZ=a[1],a[2],a[3]
     local applied=moveOwner(bar,first,a,wa,nx,ny,nz,amount,arc)
     if first==second then
@@ -1373,25 +1713,37 @@ end
 -- Apply the unit-mass Jacobian directly, retaining all dirty-chain tracking.
 local function planeParticles(bar)
     local a,b=bar.a,bar.b
+    local ax,ay,az=a[1],a[2],a[3]
     local nx,ny,nz=b[1],b[2],b[3]
     local owner=bar.ownerA
     local movable=not owner.pinned
     local share=movable and .5 or 1
     local peak=0
-    for i=1,#bar.hits do
-        local point=bar.hits[i]
+    local hits=bar.hits
+    local previous=bar.activePlane
+    bar.activePlane=nil
+    for i=1,#hits do
+        local point=hits[i]
         local s=point.state
-        local gap=(s[1]-a[1])*nx+(s[2]-a[2])*ny+(s[3]-a[3])*nz-point.radius
+        local gap=(s[1]-ax)*nx+(s[2]-ay)*ny+(s[3]-az)*nz-point.radius
         if gap< -1e-7 then
             local amount=-gap*share
             if bar.relaxBridge and movable then
                 amount=amount+min(.004,.56*amount)
+            elseif movable and bar.p.live and bar.p.def.links and #hits==1 and
+                   owner.rotationReaders==1 and #bar.bodies==0 then
+                -- Strip twist can swing the plane back into its receiver.
+                -- Reserve clearance only for a repeated hit on this step.
+                if previous then amount=amount+min(.012,2*point.radius,.25*amount) end
+                bar.activePlane=point
+            elseif movable and bar.p.dynamicOnly and bar.p.terminalProjection then
+                -- Only the residual after restoring both lengths needs help.
+                amount=amount+min(.004,.5*amount)
             end
-            local dx,dy,dz=nx*amount,ny*amount,nz*amount
-            translateNode(s,dx,dy,dz,bar.p)
+            pushReceiver(bar,s,nx,ny,nz,amount)
             if movable then
-                translateNode(owner,-dx,-dy,-dz,bar.p)
-                a[1],a[2],a[3]=a[1]-dx,a[2]-dy,a[3]-dz
+                moveOwner(bar,owner,a,1,-nx,-ny,-nz,amount,bar.relaxBridge)
+                ax,ay,az=a[1],a[2],a[3]
             end
             if -gap>peak then peak=-gap end
         end
@@ -1399,14 +1751,194 @@ local function planeParticles(bar)
     return peak
 end
 
+local function predictShift(s,x,y,z,amount)
+    local root=s.dynamicChain[s.dynamicIndex-1]
+    local f=s.animation or s
+    local dx,dy,dz=direction(s[1]+amount*x-root[1],s[2]+amount*y-root[2],s[3]+amount*z-root[3],f.ux,f.uy,f.uz)
+    return root[1]+f.length*dx,root[2]+f.length*dy,root[3]+f.length*dz
+end
+
+-- The movable receiver must lie on its bone-length sphere. If the offset
+-- cannot reach it even after rotation, intersect that sphere with the
+-- offset radius around the predicted owner. Keep the nearest azimuth.
+local function reachOffset(bar,s,ox,oy,oz,tx,ty,tz,radius,maxShift)
+    local c=bar.shape
+    local arm=sqrt(c[3]*c[3]+c[4]*c[4]+c[5]*c[5])
+    local dx,dy,dz=tx-ox,ty-oy,tz-oz
+    local gap=sqrt(dx*dx+dy*dy+dz*dz)-arm
+    if abs(gap)<=radius or arm<1e-4 then return tx,ty,tz end
+    local base=s.dynamicChain[s.dynamicIndex-1]
+    local ax,ay,az=ox-base[1],oy-base[2],oz-base[3]
+    local d=sqrt(ax*ax+ay*ay+az*az)
+    if d<1e-7 then return tx,ty,tz end
+    ax,ay,az=ax/d,ay/d,az/d
+    local x,y,z=tx-base[1],ty-base[2],tz-base[3]
+    local dot=x*ax+y*ay+z*az
+    local ux,uy,uz=direction(x-dot*ax,y-dot*ay,z-dot*az)
+    if not ux then return tx,ty,tz end
+    local length=(s.animation or s).length
+    local reach=clamp((length*length+d*d-arm*arm)/(2*d),-length,length)
+    local side=sqrt(max(0,length*length-reach*reach))
+    dx,dy,dz=reach*ax+side*ux-x,reach*ay+side*uy-y,reach*az+side*uz-z
+    if dx*dx+dy*dy+dz*dz>maxShift*maxShift then return tx,ty,tz end
+    translateNode(s,dx,dy,dz,bar.p)
+    return tx+dx,ty+dy,tz+dz
+end
+
+-- A translated offset sphere can lose reach as its owner swings back to
+-- bone length. Linearize the remaining rotation around that owner's joint.
+local function aimOffset(bar,target,x,y,z,da,db,radius)
+    local owner=bar.ownerA
+    local child=owner.dynamicChain[owner.dynamicIndex+1]
+    if not child then return end
+    local ox,oy,oz=predictShift(owner,x,y,z,da)
+    local tx,ty,tz=predictShift(target,x,y,z,-db)
+    if bar.isolatedSphere and owner.rotationReaders==1 and db>da then
+        tx,ty,tz=reachOffset(bar,target,ox,oy,oz,tx,ty,tz,radius,db)
+    end
+    local p,q,r=direction(child[1]-owner[1],child[2]-owner[2],child[3]-owner[3])
+    local wx,wy,wz=child[1]-ox,child[2]-oy,child[3]-oz
+    local i,j,k=direction(wx,wy,wz)
+    if not p or not i or p*i+q*j+r*k<=0 then return end
+    local qx,qy,qz,qw=swing(p,q,r,i,j,k)
+    local a=bar.a
+    local ux,uy,uz=rotateBy(qx,qy,qz,qw,a[1]-owner[1],a[2]-owner[2],a[3]-owner[3])
+    local ex,ey,ez=tx-ox-ux,ty-oy-uy,tz-oz-uz
+    local error=sqrt(ex*ex+ey*ey+ez*ez)
+    local lever=ux*ux+uy*uy+uz*uz
+    if error<=radius or lever<=1e-8 then return end
+    -- Change the outgoing direction by (lever x error) x direction.
+    -- Limit the correction when the lever is short or the hit is deep.
+    local scale=(1-radius/error)/lever
+    local dw=scale*(wx*ux+wy*uy+wz*uz)
+    local du=scale*(wx*ex+wy*ey+wz*ez)
+    local dx,dy,dz=dw*ex-du*ux,dw*ey-du*uy,dw*ez-du*uz
+    local limit=.25*(child.animation or child).length
+    local delta=sqrt(dx*dx+dy*dy+dz*dz)
+    if delta>limit then
+        local f=limit/delta
+        dx,dy,dz=dx*f,dy*f,dz*f
+    end
+    if delta>1e-7 then translateNode(child,dx,dy,dz,bar.p) end
+end
+
+-- Measure which side actually moved after the first length/contact fit.
+-- Transfer the residual to the less constrained side on the terminal visit.
+local function containedPoint(bar,index,target,t,x,y,z,depth,radius)
+    local h=bar.containment[index]
+    local a,b=bar.a,bar.b
+    if depth<=1e-7 then return 0 end
+    local px,py,pz=a[1],a[2],a[3]
+    if not bar.p.dynamicOnly then
+        -- A strip can pull the receiver out again as it regains width.
+        -- Keep the first sweep unchanged. On a repeated hit use both arcs
+        -- and spend at most the available inner clearance on overtravel.
+        if bar.isolatedSphere and bar.p.live and target.dynamicIndex>1 and bar.ownerA.rotationReaders==1 then
+            if bar.activeInside then
+                depth=depth+min(radius,.5*depth)
+                if depth>1e-4 then aimOffset(bar,target,x,y,z,.5*depth,.5*depth,radius) end
+                return pushDynamic(bar,t,x,y,z,depth,target,true)
+            end
+            bar.activeInside=true
+        end
+        return pushDynamic(bar,t,x,y,z,depth,target)
+    elseif bar.p.groupPass==1 then
+        h.cycle=bar.p.dynamicCycle
+        h.px,h.py,h.pz=px,py,pz
+        h.tx,h.ty,h.tz=target[1],target[2],target[3]
+        h.x,h.y,h.z=x,y,z
+        h.amount=depth*.5
+    elseif bar.p.groupPass==2 and h.cycle==bar.p.dynamicCycle and h.amount>1e-7 and x*h.x+y*h.y+z*h.z>.5 then
+        local u=clamp(((px-h.px)*h.x+(py-h.py)*h.y+(pz-h.pz)*h.z)/h.amount,0,1)
+        local v=clamp(((h.tx-target[1])*h.x+(h.ty-target[2])*h.y+(h.tz-target[3])*h.z)/h.amount,0,1)
+        local mass=u*u+v*v
+        if mass>.01 then
+            -- A small positive clearance alone can be too tight a bound for
+            -- a fast squeeze. Limit extra travel by the shorter bone as well.
+            local owner=bar.ownerA
+            local reach=min((owner.animation or owner).length,(target.animation or target).length)
+            local allowance=radius>0 and max(radius,min(.4*depth,.25*reach)) or 0
+            local da=min(depth+allowance,depth*u/mass)
+            local db=min(depth+allowance,depth*v/mass)
+            if not bar.atJoints and depth>1e-4 then aimOffset(bar,target,x,y,z,da,db,radius) end
+            translateNode(target,-x*db,-y*db,-z*db,bar.p)
+            translateNode(bar.ownerA,x*da,y*da,z*da,bar.p)
+            a[1],a[2],a[3]=px+x*da,py+y*da,pz+z*da
+            b[1],b[2],b[3]=a[1],a[2],a[3]
+            return da+db
+        end
+    end
+    if bar.isolatedSphere and bar.ownerA.rotationReaders==1 and bar.p.terminalProjection and depth>1e-4 then
+        -- A blocked pair can have no measurable translational mobility.
+        -- Its offset can still gain reach through the outgoing edge.
+        aimOffset(bar,target,x,y,z,.5*depth,.5*depth,radius)
+    end
+    return pushDynamic(bar,t,x,y,z,depth,target)
+end
+
+-- A short outward mask needs only the clamped segment distance. Use the
+-- same flat particle loop for single mounts, true offsets and strip bars.
+-- The strip impulse law is separate from the geometric candidate test.
+local function projectOuterParticles(bar,p,strip,sweep)
+    local a,b=bar.a,bar.b
+    local peak=0
+    local dx,dy,dz=b[1]-a[1],b[2]-a[2],b[3]-a[3]
+    local l2=dx*dx+dy*dy+dz*dz
+    local hits,radii=bar.hits,bar.radii
+    for i=1,#hits do
+        local s=hits[i].state
+        local radius=radii[i]
+        -- A clamped segment cannot enter a sphere if its ends
+        -- are both outside the same face of its bounding cube.
+        local x,y,z=s[1]-a[1],s[2]-a[2],s[3]-a[3]
+        if (z<radius or z-dz<radius) and (z> -radius or z-dz> -radius)
+            and (x<radius or x-dx<radius) and (x> -radius or x-dx> -radius)
+            and (y<radius or y-dy<radius) and (y> -radius or y-dy> -radius) then
+            local t=l2>1e-14 and (x*dx+y*dy+z*dz)/l2 or 0
+            if t>1 then t=1 elseif t<0 then t=0 end
+            x,y,z=x-t*dx,y-t*dy,z-t*dz
+            local d2=x*x+y*y+z*z
+            if d2<radius*radius then
+                local distance=sqrt(d2)
+                if distance>1e-9 then
+                    x,y,z=x/distance,y/distance,z/distance
+                else
+                    local normal=orthogonal(unit({dx,dy,dz},{0,1,0}))
+                    x,y,z=normal[1],normal[2],normal[3]
+                end
+                -- Some separation is lost when both chains regain their
+                -- lengths. Bound the extra impulse on deep contacts.
+                local depth=radius-distance
+                if bar.relaxBridge then
+                    depth=depth+min(bar.shape[9],.95*depth)
+                elseif strip and not p.dynamicOnly then
+                    depth=depth+min(.005,.4*depth)
+                elseif strip and not sweep then
+                    -- Repeat hits lose part of the separation during
+                    -- length fitting. Limit the extra displacement on
+                    -- the fixed clock, which seeds the next prediction.
+                    if p.display then depth=depth+min(.0015,.65*depth)
+                    else depth=depth+min(.0008,.2*depth) end
+                end
+                local delta=pushDynamic(bar,t,-x,-y,-z,depth,s)
+                if delta>peak then peak=delta end
+                dx,dy,dz=b[1]-a[1],b[2]-a[2],b[3]-a[3]
+                l2=dx*dx+dy*dy+dz*dz
+            end
+        end
+    end
+    return peak
+end
+
 local function dynamicParticles(bar)
+    if bar.outerMask then return projectOuterParticles(bar,bar.p) end
     if bar.shape[10]==2 then return planeParticles(bar) end
     local c,a,b=bar.shape,bar.a,bar.b
     local worst=0
     local hits,radii=bar.hits,bar.radii
     local near=bar.nearby
     local cursor,index=1,1
-    if bar.scan then near=nil end
+    if bar.scanHits then near=nil end
     local dx,dy,dz=b[1]-a[1],b[2]-a[2],b[3]-a[3]
     local l2=dx*dx+dy*dy+dz*dz
     local inside=c[11]
@@ -1436,12 +1968,14 @@ local function dynamicParticles(bar)
                 end
                 local sign=inside and 1 or -1
                 local depth=sign*(distance-radius)
-                -- Length fitting takes back some of the displacement. Only
-                -- over-relax external contacts, by at most the bar radius.
-                if bar.relaxBridge and not inside then
-                    depth=depth+min(c[9],.95*depth)
+                if bar.containment and bar.containment[index] and not bar.relaxBridge then
+                    worst=max(worst,containedPoint(bar,index,s,t,x,y,z,depth,radius))
+                else
+                    if bar.relaxBridge and not inside then
+                        depth=depth+min(c[9],.95*depth)
+                    end
+                    worst=max(worst,pushDynamic(bar,t,sign*x,sign*y,sign*z,depth,s))
                 end
-                worst=max(worst,pushDynamic(bar,t,sign*x,sign*y,sign*z,depth,s))
                 dx,dy,dz=b[1]-a[1],b[2]-a[2],b[3]-a[3]
                 l2=dx*dx+dy*dy+dz*dz
             end
@@ -1472,6 +2006,33 @@ local function pushDynamicBody(bar,col,t,x,y,z,depth)
             x,y,z=ax,ay,az
         end
     end
+    if bar.paired and (not bar.p.dynamicOnly or bar.p.terminalProjection) and depth>1e-7 then
+        -- A corrected endpoint can move back into the first body while
+        -- rotating away from the second one. Leave a small clearance only
+        -- on measured second-pass residuals, never on the incoming sweep.
+        if bar.p.fastBody and bar.p.groupPass==2 then
+            depth=depth+min(.002,.05*bar.shape[9],depth)
+        end
+        -- An opposing contact on a different part of the rod can undo the
+        -- preceding one. Solve for two endpoint shifts along this normal:
+        -- zero displacement at the old contact, depth at the new contact.
+        local previous=bar.lastT
+        local opposing=previous and x*bar.lastX+y*bar.lastY+z*bar.lastZ<-.5
+        bar.lastT,bar.lastX,bar.lastY,bar.lastZ=t,x,y,z
+        if opposing and abs(t-previous)>.25 then
+            local a,b=bar.ownerA,bar.ownerB
+            local delta=depth/(t-previous)
+            local sign=delta>0 and 1 or -1
+            local da,db=abs(delta)*previous,abs(delta)*(1-previous)
+            -- Keep the ordinary bounded projection for poor leverage.
+            if da<=(a.animation or a).length and db<=(b.animation or b).length then
+                x,y,z=x*sign,y*sign,z*sign
+                local first=moveOwner(bar,a,bar.a,1,-x,-y,-z,da,true)
+                local last=moveOwner(bar,b,bar.b,1,x,y,z,db,true)
+                return max(first,last)
+            end
+        end
+    end
     return pushDynamic(bar,t,x,y,z,depth)
 end
 
@@ -1497,6 +2058,7 @@ local function dynamicBody(bar,col,old,sweep,witness)
     end
     if sweep and bar.lastA[1] and old[1] then
         witness.gap=nil
+        if bar.relax then witness.contactCycle=bar.p.dynamicCycle end
         local t,v,x,y,z,clear=sweep(bar.lastA,bar.lastB,a,b,old,col,r,r,witness)
         if clear then return 0 end
         if t then
@@ -1519,30 +2081,76 @@ local function dynamicBody(bar,col,old,sweep,witness)
     if gap>col.contactPad then witness.sepX,witness.sepY,witness.sepZ=x,y,z end
     if gap>=0 then return 0 end
     local depth=-gap
-    if bar.relax and bar.p.fastBody and not sweep and depth>1e-6 then
-        local previous=witness.lastDepth
-        local pass=bar.p.groupPass
-        if witness.contactCycle==bar.p.dynamicCycle and witness.contactPass==pass-1 and previous and depth<previous*.75 and
-           x*witness.cx+y*witness.cy+z*witness.cz>.9999 and abs(t-witness.ct)<.01 then
-            -- Estimate the lost normal reach from two consecutive projections of this
-            -- same offset capsule. Relax only a small residual with a stable witness.
-            if witness.stable and depth<.001 then
-                depth=depth+min(.00025,depth*max(0,min(1,witness.lastApplied/(previous-depth)-1)))
-            end
-            witness.stable=true
-        else
-            witness.stable=false
+    if bar.relax and bar.p.fastBody and bar.p.groupPass==2 and depth>1e-6 and depth<.001 then
+        -- Reuse the first sweep's terminal measurement. Only extrapolate
+        -- a shrinking residual at the same contact on the offset rod.
+        local previous=witness.gap and -witness.gap
+        if witness.contactCycle==bar.p.dynamicCycle and previous and depth<previous*.75 and
+           x*witness.x+y*witness.y+z*witness.z>.9999 and abs(t-witness.s)<.01 then
+            depth=depth+min(.00025,depth,depth*depth/(previous-depth))
         end
-        witness.lastApplied=depth
-        witness.lastDepth,witness.contactPass,witness.contactCycle=-gap,pass,bar.p.dynamicCycle
-        witness.cx,witness.cy,witness.cz,witness.ct=x,y,z,t
     end
     return pushDynamicBody(bar,col,t,x,y,z,depth)
 end
 
+-- A single receiver can constrain the final strip roll without moving a
+-- joint. Resolve the plane already hit in this projection, or the existing
+-- offset-sphere containment, while recording its frame for the next sweep.
+local function twistContact(bar,over)
+    local owner,a=bar.ownerA,bar.lastA
+    local s=bar.hits[1].state
+    local ux,uy,uz=a[1]-owner[1],a[2]-owner[2],a[3]-owner[3]
+    local vx,vy,vz=s[1]-owner[1],s[2]-owner[2],s[3]-owner[3]
+    local plane=bar.activePlane
+    local limit
+    if plane then
+        -- The plane offset projected onto its own normal is invariant
+        -- under roll. Only the normal's alignment to the receiver changes.
+        local n=bar.lastB
+        limit=plane.radius+ux*n[1]+uy*n[2]+uz*n[3]
+        ux,uy,uz=n[1],n[2],n[3]
+    else
+        local radius=bar.radii[1]
+        local ex,ey,ez=s[1]-a[1],s[2]-a[2],s[3]-a[3]
+        local error2=ex*ex+ey*ey+ez*ez
+        if error2<=(radius+1e-4)^2 then return end
+        limit=.5*(error2-radius*radius)
+    end
+    local chain=owner.dynamicChain
+    local child=chain[owner.dynamicIndex+1] or chain[owner.dynamicIndex-1]
+    local x,y,z=direction(child[1]-owner[1],child[2]-owner[2],child[3]-owner[3])
+    if not x then return end
+    local axialU,axialV=ux*x+uy*y+uz*z,vx*x+vy*y+vz*z
+    local along=ux*vx+uy*vy+uz*vz-axialU*axialV
+    local across=x*(uy*vz-uz*vy)+y*(uz*vx-ux*vz)+z*(ux*vy-uy*vx)
+    local span=sqrt(along*along+across*across)
+    if span<1e-12 then return end
+    -- Rotating around the outgoing axis leaves the two axial components
+    -- fixed. The planar dot product must reach this value for containment.
+    limit=plane and limit-axialU*axialV or along+limit
+    if along>=limit then return end
+    local slack=math.acos(clamp(limit/span,-1,1))
+    local angle=math.atan2(across,along)
+    -- Preserve the ten-degree sphere bound and prevent a plane from
+    -- flipping a whole strip when the requested half-space is unreachable.
+    local half=.5*min(plane and math.pi/3 or math.pi/18,max(0,abs(angle)-slack))
+    if half<=1e-7 then return end
+    local sine=angle>0 and math.sin(half) or -math.sin(half)
+    local frame=over[owner.node]
+    multiply(frame,x*sine,y*sine,z*sine,math.cos(half),frame)
+    dynamicEndpoints(bar,over,a,bar.lastB)
+end
+
 local function rememberDynamic(p,over)
     if p.dynamic then
-        for _,bar in ipairs(p.dynamic) do dynamicEndpoints(bar,over,bar.lastA,bar.lastB) end
+        for _,bar in ipairs(p.dynamic) do
+            dynamicEndpoints(bar,over,bar.lastA,bar.lastB)
+            if bar.activePlane or bar.activeInside or
+               (bar.p.dynamicOnly and bar.isolatedSphere and bar.ownerA.rotationReaders==1 and (p.display or p.live)) then
+                twistContact(bar,over)
+                bar.activePlane,bar.activeInside=nil,nil
+            end
+        end
     end
 end
 
@@ -1552,8 +2160,8 @@ end
 -- generation. Offset shapes also depend on bone orientations.
 local function unchangedBar(bar,cycle)
     if bar.cycle~=cycle or bar.stale then return false end
-    if not bar.atJoints and (bar.frameA~=bar.ownerA.dynamicChain.dynamicVersion or
-                              bar.frameB~=bar.ownerB.dynamicChain.dynamicVersion) then return false end
+    if bar.rotateA and bar.frameA~=bar.ownerA.dynamicChain.dynamicVersion then return false end
+    if bar.rotateB and bar.frameB~=bar.ownerB.dynamicChain.dynamicVersion then return false end
     if bar.seenA~=bar.ownerA.revision or bar.seenB~=bar.ownerB.revision then return false end
     local observed=bar.observed
     if #bar.nearby==0 then return true end
@@ -1617,8 +2225,10 @@ local function projectBodyOnly(p,over,sweep)
         local bar=p.activeDynamic[n]
         local a,b=bar.ownerA,bar.ownerB
         if bar.cleanCycle~=cycle or bar.revA~=a.revision or bar.revB~=b.revision or
-           not bar.atJoints and (bar.frameA~=a.dynamicChain.dynamicVersion or bar.frameB~=b.dynamicChain.dynamicVersion) then
+           bar.rotateA and bar.frameA~=a.dynamicChain.dynamicVersion or
+           bar.rotateB and bar.frameB~=b.dynamicChain.dynamicVersion then
             dynamicEndpoints(bar,over,bar.a,bar.b)
+            if bar.paired then bar.lastT=nil end
             bodyNeighbours(bar,p,sweep)
             local q=bar.bodyBox
             local cursor,last,count=1,0,bar.localCount
@@ -1659,33 +2269,48 @@ local function projectDynamic(p,over,sweep)
     if p.dynamic then
         for _,k in ipairs(p.dynamicWatch) do updateDynamicPoint(p,k) end
     end
-    local activeBars=p.activeDynamic
-    if p.revisitBars then
-        p.barPass=p.barPass+1
-        if p.barPass>p.bridgePasses then activeBars=p.revisitBars end
-    end
-    for _,bar in ipairs(activeBars or {}) do
+    for _,bar in ipairs(p.activeDynamic or {}) do
         if not p.dynamicOnly or not unchangedBar(bar,p.dynamicCycle) then
+        -- A link can stretch a rod owner clear of a body, only to put it
+        -- back inside when length is restored. On the terminal visit test
+        -- the two attachments at their reachable radii, before broad phase.
+        if bar.paired and not bar.p.dynamicOnly and not sweep then
+            for side=1,2 do
+                local s=side==1 and bar.ownerA or bar.ownerB
+                if s.dynamicIndex>1 then
+                    local parent=s.dynamicChain[s.dynamicIndex-1]
+                    local x,y,z=s[1]-parent[1],s[2]-parent[2],s[3]-parent[3]
+                    local length=sqrt(x*x+y*y+z*z)
+                    local delta=(s.animation or s).length-length
+                    if length>1e-7 and abs(delta)>1e-7 then
+                        local scale=delta/length
+                        translateNode(s,x*scale,y*scale,z*scale,bar.p)
+                        residual=max(residual,abs(delta))
+                    end
+                end
+            end
+        end
         dynamicEndpoints(bar,over,bar.a,bar.b)
         if not bar.scan then dynamicNear(bar,sweep) end
         local moved=#bar.hits>0 and dynamicParticles(bar) or 0
-        residual=max(residual,moved)
-        local active=moved>0
-        if not (bar.ownerA.pinned and bar.ownerB.pinned) then
-            if not bar.scan and moved>0 then dynamicNear(bar,sweep) end
+        local peak=moved
+        if #bar.bodies>0 and not (bar.ownerA.pinned and bar.ownerB.pinned) then
+            if bar.paired then bar.lastT=nil end
+            if not bar.scanBodies and moved>0 then dynamicNear(bar,sweep) end
             local near,cursor,last=bar.nearBodies,1,0
-            if bar.scan then near=nil end
+            if bar.scanBodies then near=nil end
             while true do
                 local index=near and near[cursor] or (not near and last+1)
                 if not index or index>#bar.bodies then break end
                 last,cursor=index,cursor+1
                 local id=bar.bodies[index]
                 moved=dynamicBody(bar,p.cols[id],p.oldCols[id],sweep,bar.witnesses[id])
-                if moved>0 then active=true;near=nil;residual=max(residual,moved) end
+                if moved>0 then near=nil;peak=max(peak,moved) end
             end
         end
+        if peak>residual then residual=peak end
         if p.dynamicOnly then
-            if active then bar.cycle=nil
+            if peak>0 then bar.cycle=nil
             else observeBar(bar,p.dynamicCycle) end
         end
         end
@@ -1770,6 +2395,7 @@ local function groupsFor(ch)
     masks[ch]=groups
     return groups
 end
+local tailSetup
 function M.new(definitions,display,clockGuard,garment)
     local obj={profiles={},overrides={},collisionNodes={},garment=garment}
     for _,def in ipairs(definitions) do
@@ -1829,7 +2455,12 @@ function M.new(definitions,display,clockGuard,garment)
         end
         if p.coupled then
             p.authoredChains=p.chains
-            if def.dynamic then bindDynamic(p) end
+            if def.dynamic then
+                bindDynamic(p)
+                if display and def.tailRecovery and not def.links then
+                    p.tails=tailSetup(p,def.tailRecovery)
+                end
+            end
         end
         if p.fastBody and not garment then
             local owners={}
@@ -1842,17 +2473,6 @@ function M.new(definitions,display,clockGuard,garment)
                     owners[id]=true
                 end
                 if not p.independentFrames then break end
-            end
-        end
-        if p.independentFrames then
-            for _,bar in ipairs(p.dynamic) do
-                if not bar.atJoints and bar.shape[10]==1 then
-                    for _,owner in ipairs({bar.ownerA,bar.ownerB}) do
-                        local chain=owner.dynamicChain
-                        chain.groupFrames=chain.groupFrames or {}
-                        chain.groupFrames[owner.dynamicIndex]=true
-                    end
-                end
             end
         end
         for index,states in ipairs(p.chains) do
@@ -1875,14 +2495,15 @@ end
 -- A hitch or teleport starts a fresh trajectory on the same rig. Keep its
 -- allocated topology and buffers, discard the old sweep and contact history.
 function M.reset(obj)
+    obj.ratio=nil
     for _,p in ipairs(obj.profiles) do
         p.previousPose=nil
+        p.swingBodies=nil
+        if p.tails then p.tails.applied=nil end
         for _,idx in ipairs(p.colliders) do p.fat[idx][1]=nil end
         for _,states in ipairs(p.chains) do
-            states.tailTouched=nil
+            states.timeRatio,states.lastRatio=nil,nil
             states.lastTailContact=nil
-            if states.tailSite then states.tailSite.previous=nil end
-            if p.tails then p.tails.applied=nil end
             states.bounds,states.unchecked=nil,nil
             for _,k in ipairs(states) do
                 k[1],k[2],k[3],k.animation=nil,nil,nil,nil
@@ -2310,6 +2931,7 @@ local function preparePair(pair,states,p,reset)
     local n,idx=pair.node,pair.collider
     pair.tick=states.tick
     pair.simple=false
+    pair.testA=nil
     pair.t,pair.pointV,pair.plane,pair.tipRevision=nil,nil,nil,nil
     local a,b,c=pair.a,pair.b,p.cols[idx]
     pair.body=c
@@ -2410,21 +3032,330 @@ local function carryImpact(pair,p,t,u,nx,ny,nz)
     carryNormal(a,b,pair.moveParent,t,nx,ny,nz,travel)
 end
 
+-- The separating normal closest to n on the unit circle p.axis = radius.
+-- p is the offset from a cap centre, or its projection onto an axial slice.
+local function tangentAxis(px,py,pz,nx,ny,nz,radius)
+    local length2=px*px+py*py+pz*pz
+    if length2<radius*radius or length2<1e-24 then return end
+    local along=(px*nx+py*ny+pz*nz)/length2
+    local tx,ty,tz=nx-along*px,ny-along*py,nz-along*pz
+    local side2=tx*tx+ty*ty+tz*tz
+    if side2<1e-16 then return end
+    local normal=radius/length2
+    local side=sqrt(max(0,1-normal*radius)/side2)
+    return normal*px+side*tx,normal*py+side*ty,normal*pz+side*tz
+end
+
+-- A capsule is the convex hull of its end spheres. A plane supporting the
+-- parent sphere can touch either cap or both (along the cylindrical side).
+local function tangentPlane(a,c,r,nx,ny,nz)
+    local px,py,pz=a[1]-c[1],a[2]-c[2],a[3]-c[3]
+    local ux,uy,uz=c[4],c[5],c[6]
+    local sphere=c[9]==0 or c.axis2<1e-24
+    local dot=px*nx+py*ny+pz*nz
+    local delta=sphere and 0 or ux*nx+uy*ny+uz*nz
+    local clearance=dot-max(0,delta)
+    if clearance>=r then return nx,ny,nz,clearance end
+    if dot<r then
+        local x,y,z=tangentAxis(px,py,pz,nx,ny,nz,r)
+        if x and (sphere or x*ux+y*uy+z*uz<=0) then return x,y,z,r end
+    end
+    if sphere then return end
+    if dot-delta<r then
+        local x,y,z=tangentAxis(px-ux,py-uy,pz-uz,nx,ny,nz,r)
+        if x and x*ux+y*uy+z*uz>=0 then return x,y,z,r end
+    end
+    local v=(px*ux+py*uy+pz*uz)/c.axis2
+    local nd=delta/c.axis2
+    local x,y,z=tangentAxis(px-v*ux,py-v*uy,pz-v*uz,nx-nd*ux,ny-nd*uy,nz-nd*uz,r)
+    return x,y,z,r
+end
+
+-- Clamping a contact displacement to a cone can put it back inside the leg.
+-- On the rim of the cone solve for the required normal height, choosing the
+-- nearer of the two points or the furthest reachable height in a squeeze.
+-- Oriented hinges and two-axis limits remain with fitChain.
+local function fitContactCone(ch,states,n,nx,ny,nz)
+    local j,a,b=ch.j[n],states[n-1],states[n]
+    local f=b.animation or b
+    local length=f.length
+    if j[4]<=-1 or f.ax or length<1e-7 then return end
+    local dx,dy,dz=f.rx,f.ry,f.rz
+    if ch.bend and n>2 then
+        local g,parent=states[n-2],a.animation or a
+        local px,py,pz=direction(a[1]-g[1],a[2]-g[2],a[3]-g[3],parent.ux,parent.uy,parent.uz)
+        dx,dy,dz=bentReference(parent,px,py,pz,dx,dy,dz)
+    end
+    local x,y,z=(b[1]-a[1])/length,(b[2]-a[2])/length,(b[3]-a[3])/length
+    local dot=x*dx+y*dy+z*dz
+    if dot>=j[4] then return end
+    local h=x*nx+y*ny+z*nz
+    local u,v,w=coneDirection(dx,dy,dz,x,y,z,dot,j)
+    local c=dx*nx+dy*ny+dz*nz
+    if u*nx+v*ny+w*nz<h and 1-c*c>1e-12 then
+        local perp=1/sqrt(1-c*c)
+        local bx,by,bz=(nx-c*dx)*perp,(ny-c*dy)*perp,(nz-c*dz)*perp
+        local along=min(j[5],max(-j[5],(h-c*j[4])*perp))
+        local side=sqrt(max(0,j[5]*j[5]-along*along))
+        local tx,ty,tz=dy*bz-dz*by,dz*bx-dx*bz,dx*by-dy*bx
+        if x*tx+y*ty+z*tz<0 then side=-side end
+        u,v,w=j[4]*dx+along*bx+side*tx,j[4]*dy+along*by+side*ty,j[4]*dz+along*bz+side*tz
+    end
+    b[1],b[2],b[3]=a[1]+length*u,a[2]+length*v,a[3]+length*w
+end
+
+-- Preserve the first impulse. For residual overlaps solve against a common
+-- support plane, so restoring the link length will not undo the correction.
+local function separateEdge(ch,states,pair,terminal)
+    local t,nx,ny,nz,depth=pair.s,pair.x,pair.y,pair.z,-pair.gap
+    if depth<=1e-7 then return 0 end
+    local a,b,c=pair.a,pair.b,pair.body
+    if not terminal then return pushEdge(a,b,t,nx,ny,nz,depth,pair.moveParent) end
+    local ax,ay,az=a[1],a[2],a[3]
+    local bx,by,bz=b[1],b[2],b[3]
+    if pair.moveParent then
+        local g,f=states[pair.node-2],a.animation or a
+        -- Only motion transverse to the upstream bone survives its length
+        -- constraint. Limit the effective mass correction near a singularity.
+        local wa=1-t
+        local turn=((ax-g[1])*nx+(ay-g[2])*ny+(az-g[3])*nz)/max(1e-8,f.length)
+        local mass=wa*wa+t*t
+        local movable=mass-wa*wa*min(1,turn*turn)
+        pushEdge(a,b,t,nx,ny,nz,depth*min(2,mass/max(1e-8,movable)),true)
+        local x,y,z=direction(a[1]-g[1],a[2]-g[2],a[3]-g[3],f.ux,f.uy,f.uz)
+        a[1],a[2],a[3]=g[1]+x*f.length,g[2]+y*f.length,g[3]+z*f.length
+        fitContactCone(ch,states,pair.node-1,nx,ny,nz)
+    end
+    local r=c[8]+pair.rA
+    local x,y,z,d=tangentPlane(a,c,r,nx,ny,nz)
+    if not x and pair.moveParent then
+        -- An embedded pivot cannot support a plane. Free the pivot on its
+        -- sphere of reach before positioning the child relative to it.
+        local _,_,ux,uy,uz,gap=Contacts.closest(a,a,c,pair.rA,pair.rA)
+        if gap<0 then
+            pushEdge(states[pair.node-2],a,1,ux,uy,uz,-gap+1e-9,false)
+            x,y,z,d=tangentPlane(a,c,r,nx,ny,nz)
+        end
+    end
+    if x then
+        local f=b.animation or b
+        local dx,dy,dz=direction(b[1]-a[1],b[2]-a[2],b[3]-a[3],f.ux,f.uy,f.uz)
+        dx,dy,dz=dx*f.length,dy*f.length,dz*f.length
+        b[1],b[2],b[3]=a[1]+dx,a[2]+dy,a[3]+dz
+        local shift=c[8]+pair.rB-d-(dx*x+dy*y+dz*z)
+        if shift>0 then pushEdge(a,b,1,x,y,z,shift,false) end
+        fitContactCone(ch,states,pair.node,x,y,z)
+    elseif not pair.moveParent then
+        return pushEdge(a,b,t,nx,ny,nz,depth,false)
+    end
+    return max(abs(a[1]-ax),abs(a[2]-ay),abs(a[3]-az),abs(b[1]-bx),abs(b[2]-by),abs(b[3]-bz))
+end
+
+-- Discrete point rechecks only need a normal for penetrating samples.
+local function displacePoint(a,b,c,r)
+    local x,y,z=b[1]-c[1],b[2]-c[2],b[3]-c[3]
+    if c[9]==1 and c.axis2>1e-24 then
+        local ux,uy,uz=c[4],c[5],c[6]
+        local along=ux*x+uy*y+uz*z
+        if along>0 then
+            local v=along<c.axis2 and along/c.axis2 or 1
+            x,y,z=x-v*ux,y-v*uy,z-v*uz
+        end
+    end
+    local d2=x*x+y*y+z*z
+    local radius=r+c[8]
+    if d2>=radius*radius then return 0 end
+    local d=sqrt(d2)
+    local depth=-(d-r-c[8])
+    if depth<=1e-7 then return 0 end
+    if d>1e-12 then return pushEdge(a,b,1,x/d,y/d,z/d,depth,false) end
+    local _,_,dx,dy,dz=Contacts.closest(b,b,c,r,r)
+    return pushEdge(a,b,1,dx,dy,dz,depth,false)
+end
+
+local function projectPoint(pair,c)
+    local a,b,r=pair.a,pair.b,pair.rB
+    if c.inside then
+        local x,y,z=b[1]-c[1],b[2]-c[2],b[3]-c[3]
+        local t=max(0,min(1,(x*c[4]+y*c[5]+z*c[6])*c[7]))
+        x,y,z=x-t*c[4],y-t*c[5],z-t*c[6]
+        local d=sqrt(x*x+y*y+z*z)
+        local depth=d-max(0,c[8]-r)
+        if depth>1e-7 then return pushEdge(a,b,1,-x/d,-y/d,-z/d,depth,false) end
+        return 0
+    end
+    if c[9]==2 then
+        local depth=r+c[8]-(b[1]-c[1])*c[4]-(b[2]-c[2])*c[5]-(b[3]-c[3])*c[6]
+        return pushEdge(a,b,1,c[4],c[5],c[6],depth,false)
+    end
+    local peak=0
+    if pair.pointV then
+        peak=projectImpact(a,b,c,1,pair.pointV,pair.px,pair.py,pair.pz,r,r,false)
+    end
+    if peak==0 and pair.tipRevision==b.revision then
+        if pair.tipGap < -1e-7 then return pushEdge(a,b,1,pair.tipNX,pair.tipNY,pair.tipNZ,-pair.tipGap,false) end
+        return 0
+    end
+    local correction=displacePoint(a,b,c,r)
+    if correction>peak then return correction end
+    return peak
+end
+
+-- A point can move its own descendants, never an earlier joint. Traverse
+-- masks in authored order and keep any incoming impact plane for this tick.
+local function pointPass(contacts,start,last)
+    local first,dirty=last+1,last+1
+    for i=1,#contacts do
+        local pair=contacts[i]
+        local n=pair.node
+        if n>=start then
+            local peak=projectPoint(pair,pair.body)
+            if peak>0 then
+                local b=pair.b
+                b.revision=b.revision+1
+                if n<dirty then dirty=n end
+                if peak>1e-7 and n<first then first=n end
+            end
+        end
+    end
+    return first,dirty
+end
+
+local function solvePoints(ch,states,p,contacts,reset)
+    local tick,last=states.tick,#states
+    local direct=#states.groups==1
+    for i=1,#contacts do
+        local pair=contacts[i]
+        local c=p.cols[pair.collider]
+        pair.tick,pair.body=tick,c
+        pair.pointV,pair.tipRevision=nil,nil
+        if c.inside or c[9]==2 then
+            direct=false
+        elseif not reset then
+            local b,r=pair.b,pair.rB
+            local old,box=b.before,c.bounds
+            local hit,v,x,y,z
+            if (b[1]+r>=box[1] or old[1]+r>=box[1]) and (b[1]-r<=box[4] or old[1]-r<=box[4]) and
+                (b[2]+r>=box[2] or old[2]+r>=box[2]) and (b[2]-r<=box[5] or old[2]-r<=box[5]) and
+                (b[3]+r>=box[3] or old[3]+r>=box[3]) and (b[3]-r<=box[6] or old[3]-r<=box[6]) then
+                hit,v,x,y,z=sweptImpact(old,old,b,b,p.oldCols[pair.collider],c,r,r,nil,pair)
+            else
+                pair.tipRevision,pair.tipGap=b.revision,0
+            end
+            if hit then
+                pair.pointV,pair.px,pair.py,pair.pz=v,x,y,z
+                states.hits[pair.group]=tick
+                direct=false
+            end
+        end
+    end
+    local first,dirty=pointPass(contacts,2,last)
+    if first>last then states.unchecked=dirty<=last;return end
+
+    -- In a squeeze the cone can put a particle back inside the body. Keep
+    -- the original tolerance and 15 residual corrections after the sweep.
+    -- A single exterior shape needs only its ordered list of point indices:
+    -- test the changed suffix directly, including newly reached particles.
+    local group=states.groups[1]
+    local body=p.cols[group.collider]
+    local start=1
+    states.unchecked=true
+    if not fitChain(ch,states,first,true) then return end
+    for correction=1,15 do
+        if direct then
+            while start<=#group and -group[start]<dirty do start=start+1 end
+            first,dirty=last+1,last+1
+            for i=start,#group do
+                local n=-group[i]
+                local b=states[n]
+                local peak=displacePoint(states[n-1],b,body,b.r)
+                if peak>0 then
+                    b.revision=b.revision+1
+                    if n<dirty then dirty=n end
+                    if peak>1e-7 and n<first then first=n end
+                end
+            end
+        else
+            -- Several bodies may push the same vertex. Refresh the sparse
+            -- neighbourhood only after motion, retaining the original sweep.
+            local _,changed
+            if not states.singlePoints then _,changed=activeContacts(states,p,dirty) end
+            if changed then
+                for i=1,#contacts do
+                    local pair=contacts[i]
+                    if pair.tick~=tick then
+                        pair.tick,pair.body=tick,p.cols[pair.collider]
+                        pair.tipRevision,pair.pointV=nil,nil
+                    end
+                end
+            end
+            first,dirty=pointPass(contacts,dirty,last)
+        end
+        if first>last or not fitChain(ch,states,first,true) then break end
+    end
+    states.unchecked=true
+end
+
 local function resolveEdges(ch,states,p,reset,revisit,carry)
     if not revisit then states.tick=states.tick+1 end
     if #states.groups==0 then return end
+    if p.pointOnly==nil then
+        -- Preserve the coupled clock for split views and swept segments.
+        local points=not (p.coupled or p.linkSchedule or p.def.contactSubset)
+        if points then
+            for _,chain in ipairs(p.def.chains) do
+                if (chain.segment_count or 0)>0 then points=false;break end
+            end
+        end
+        p.pointOnly=points
+    end
+    if p.pointOnly and #states.groups==1 then
+        local group=states.groups[1]
+        local id=group.collider
+        if #group<=16 and not (p.clockGuard and p.clockGuard[id]) then
+            -- A point can only push its own suffix. With one shape and no
+            -- clock guard a short mask needs no spatial index.
+            local mask=states.singlePoints
+            if not mask then
+                mask={}
+                for i=1,#group do
+                    local n=-group[i]
+                    local b=states[n]
+                    mask[i]={node=n,collider=id,group=group,a=states[n-1],b=b,rB=b.r}
+                end
+                states.singlePoints=mask
+            end
+            return solvePoints(ch,states,p,mask,reset)
+        end
+    end
     local contacts=activeContacts(states,p)
     if #contacts==0 then return end
-    for i=1,#contacts do
-        if not revisit or contacts[i].tick~=states.tick then preparePair(contacts[i],states,p,reset or revisit) end
+    if p.pointOnly then return solvePoints(ch,states,p,contacts,reset) end
+    local iterations=2
+    -- Shared attachments can be written directly from the override table.
+    -- Track their motion too when reusing edge witnesses within this tick.
+    local root=states[1]
+    if revisit and (states.contactX~=root[1] or states.contactY~=root[2] or states.contactZ~=root[3]) then
+        root.revision=root.revision+1
     end
-    local iterations=revisit and 3 or 16
+    states.contactX,states.contactY,states.contactZ=root[1],root[2],root[3]
+    local pending=not revisit
+    for i=1,#contacts do
+        local pair=contacts[i]
+        if not revisit or pair.tick~=states.tick then
+            preparePair(pair,states,p,reset or revisit)
+            pending=true
+        elseif pair.testA~=pair.a.revision or pair.testB~=pair.b.revision then
+            pending=true
+        end
+    end
+    if not pending then return end
     for iteration=1,iterations do
         local first,dirty=#states+1,#states+1
         for j=1,#contacts do
             local pair=contacts[j]
             local a,b=pair.a,pair.b
-            if iteration==1 or pair.testA~=a.revision or pair.testB~=b.revision then
+            if pair.testA~=a.revision or pair.testB~=b.revision then
                 pair.testA,pair.testB=a.revision,b.revision
                 local ra,rb,c=pair.rA,pair.rB,pair.body
                 local peak=0
@@ -2440,23 +3371,11 @@ local function resolveEdges(ch,states,p,reset,revisit,carry)
                     end
                     local gap=pair.gap
                     if gap and gap<0 then
-                        peak=pushEdge(a,b,pair.s,pair.x,pair.y,pair.z,-gap,true)
+                        peak=separateEdge(ch,states,pair,iteration==iterations)
                         if peak>0 then impactT,impactU,nx,ny,nz=pair.s,pair.u,pair.x,pair.y,pair.z end
                     end
-                elseif c.inside then
-                    local dx,dy,dz=b[1]-c[1],b[2]-c[2],b[3]-c[3]
-                    local t=max(0,min(1,(dx*c[4]+dy*c[5]+dz*c[6])*c[7]))
-                    dx,dy,dz=dx-t*c[4],dy-t*c[5],dz-t*c[6]
-                    local d=sqrt(dx*dx+dy*dy+dz*dz)
-                    local depth=d-max(0,c[8]-rb)
-                    if depth>1e-7 then
-                        peak=pushEdge(a,b,1,-dx/d,-dy/d,-dz/d,depth,false)
-                    end
-                elseif c[9]==2 then
-                    -- Signed distance to a plane is affine along a tapered edge.
-                    -- Existing node masks retain ownership of the endpoint checks.
-                    local depth=rb+c[8]-(b[1]-c[1])*c[4]-(b[2]-c[2])*c[5]-(b[3]-c[3])*c[6]
-                    peak=max(peak,pushEdge(a,b,1,c[4],c[5],c[6],depth,false))
+                elseif c.inside or c[9]==2 then
+                    peak=projectPoint(pair,c)
                 else
                     if pair.t then
                         -- Keep the impact on its incoming side through the remainder
@@ -2480,7 +3399,7 @@ local function resolveEdges(ch,states,p,reset,revisit,carry)
                         end
                         local gap=pair.gap
                         if gap and gap<0 then
-                            local push=pushEdge(a,b,pair.s,pair.x,pair.y,pair.z,-gap,pair.moveParent)
+                            local push=separateEdge(ch,states,pair,iteration==iterations)
                             if push>peak then
                                 peak=push
                                 impactT,impactU,nx,ny,nz=pair.s,pair.u,pair.x,pair.y,pair.z
@@ -2526,9 +3445,18 @@ local function resolveEdges(ch,states,p,reset,revisit,carry)
             end
         end
         if first>#states then states.unchecked=dirty<=#states;break end
-        -- A cone or an opposing contact can exactly undo a projection. Stop
-        -- iterating once the fitted pose no longer moves in that case.
-        if not fitChain(ch,states,first,true) then states.unchecked=true;break end
+        -- Rebuild neighbours only when another sweep will consume them.
+        -- A later group update visits only genuinely changed endpoints.
+        if not fitChain(ch,states,first,true) or iteration==iterations then
+            states.unchecked=true
+            if p.coupled then
+                for i=1,#contacts do
+                    local pair=contacts[i]
+                    pair.testA,pair.testB=pair.a.revision,pair.b.revision
+                end
+            end
+            break
+        end
         local _,changed=activeContacts(states,p,dirty)
         if changed then
             for i=1,#contacts do
@@ -2689,9 +3617,10 @@ local function writeOverrides(ch,states,poses,overrides,positionsOnly,published)
     if states.garmentFrames then
         -- Reuse the parent's last swing only when the loop computed it from
         -- the tip's own axis. A pinned two-joint chain never enters the loop.
-        if first==last or tip.animation or (published and published[last-1]) then
+        if first==last or (published and published[last-1]) then
             local parent=states[last-1]
-            local ax,ay,az=tip.ux,tip.uy,tip.uz
+            local axis=tip.animation or tip
+            local ax,ay,az=axis.ux,axis.uy,axis.uz
             local bx,by,bz=direction(tip[1]-parent[1],tip[2]-parent[2],tip[3]-parent[3],ax,ay,az)
             i,j,l,w=swing(ax,ay,az,bx,by,bz)
         end
@@ -2702,29 +3631,48 @@ local function writeOverrides(ch,states,poses,overrides,positionsOnly,published)
 end
 -- Optional display-only two-link recovery. Resolve this after the regular
 -- dynamic and longitudinal contacts; all trials use the same solved pose.
-local function tailSetup(p,selection)
+tailSetup=function(p,selection)
+    -- A correction at an earlier joint can reach the tip through follow or
+    -- the reach extension of a cross-chain capsule. Ignore inert selections.
+    local movable={}
+    local function markOwner(state,bar)
+        if state.pinned then return end
+        local chain=state.dynamicChain
+        local crosses=bar.ownerA.dynamicChain~=bar.ownerB.dynamicChain
+        if state.dynamicIndex>=#chain-2 or crosses and
+            ((chain.dynamicFollow or 0)>0 or bar.atJoints and state.dynamicIndex>2) then
+            movable[chain]=true
+        end
+    end
+    for _,bar in ipairs(p.activeDynamic) do
+        markOwner(bar.ownerA,bar)
+        markOwner(bar.ownerB,bar)
+        for _,node in ipairs(bar.hits) do
+            local chain=node.state.dynamicChain
+            if node.state.dynamicIndex>=#chain-2 then movable[chain]=true end
+        end
+    end
     local sites={}
+    local selected={}
     local affected={}
     local attachment={}
     for _,ch in ipairs(p.order) do if ch.attach then attachment[ch.attach]=true end end
     for _,index in ipairs(selection) do
         local ch,ss=p.def.chains[index],p.authoredChains[index]
-        if ss and #ss>=3 then
+        if movable[ss] and not selected[ss] and #ss>=3 then
             local n=#ss
             -- The two-link construction has no authored angular-limit solve.
             if ch.j[n][4]<=-1 and ch.j[n-1][4]<=-1 and not ch.j[n][11] and not ch.j[n-1][11] and
                not attachment[ss[n].node] and not attachment[ss[n-1].node] and not attachment[ss[n-2].node] then
                 local site={states=ss,ch=ch,a=ss[n-2],b=ss[n-1],c=ss[n],oldB={},oldC={}}
                 sites[#sites+1]=site
-                ss.tailSite=site
+                selected[ss]=site
                 affected[site.a],affected[site.b],affected[site.c]=true,true,true
             end
         end
     end
+    if #sites==0 then return end
     local checks={}
-    local function add(a,b,bodies,ra,rb,bar)
-        checks[#checks+1]={a=a,b=b,bodies=bodies,ra=ra,rb=rb,bar=bar,oldA={},oldB={},newA={},newB={},gaps={}}
-    end
     for _,site in ipairs(sites) do
         local masks={}
         for _,group in ipairs(site.states.groups) do
@@ -2736,25 +3684,37 @@ local function tailSetup(p,selection)
                         bodies={}
                         masks[signed]=bodies
                         local a,b=site.states[signed>0 and i-1 or i],site.states[i]
-                        add(a,b,bodies,a.r,b.r)
+                        checks[#checks+1]={newA=a,newB=b,bodies=bodies,ra=a.r,rb=b.r,oldA={},oldB={},gaps={}}
                     end
                     bodies[#bodies+1]=group.collider
                 end
             end
         end
     end
-    local particles={}
+    -- Before each recovery rememberDynamic stores the solved pose in lastA/lastB.
+    -- One candidate pair per moving shape serves its body and all particles.
+    local particles,moving={},{}
     for _,bar in ipairs(p.dynamic) do
         local attached=affected[bar.ownerA] or affected[bar.ownerB]
-        if attached then
+        local pair
+        if attached and (#bar.bodies>0 or #bar.hits>0) then
             if bar.shape[10]==2 or bar.shape[11] then return end
-            add(nil,nil,bar.bodies,bar.shape[9],bar.shape[9],bar)
+            pair={bar=bar,oldA=bar.lastA,oldB=bar.lastB,newA={},newB={}}
+            moving[#moving+1]=pair
+            if #bar.bodies>0 then
+                pair.bodies,pair.ra,pair.rb,pair.gaps=bar.bodies,bar.shape[9],bar.shape[9],{}
+                checks[#checks+1]=pair
+            end
         end
+        local needsFrame=attached and #bar.bodies==0
         for _,node in ipairs(bar.hits) do
             if attached or affected[node.state] then
                 if bar.shape[10]==2 or bar.shape[11] then return end
+                local a,b=bar.lastA,bar.lastB
+                if pair then a,b=pair.newA,pair.newB end
                 particles[#particles+1]={bar=bar,target=node.state,radius=bar.shape[9]+node.radius,
-                    oldA={},oldB={},oldTarget={},newA={},newB={}}
+                    oldA=bar.lastA,oldB=bar.lastB,oldTarget={},newA=a,newB=b,needsFrame=needsFrame}
+                needsFrame=false
             end
         end
     end
@@ -2764,7 +3724,17 @@ local function tailSetup(p,selection)
             if shape[10]==2 or shape[11] then return end
         end
     end
-    return {sites=sites,checks=checks,particles=particles}
+    -- Do not let unsupported selections change solver flags or clock choice.
+    for _,site in ipairs(sites) do site.states.tailSite=site end
+    if p.dynamicOnly then
+        for _,bar in ipairs(p.dynamic) do
+            local target=#bar.bodies==1 and p.def.cols[bar.bodies[1]]
+            local owner=selected[bar.ownerA.dynamicChain] or selected[bar.ownerB.dynamicChain]
+            bar.relax=owner and bar.shape[10]==1 and not bar.atJoints and bar.ownerA~=bar.ownerB
+                      and #bar.hits==0 and target and target[10]~=2 and not target[11]
+        end
+    end
+    return {sites=sites,checks=checks,particles=particles,moving=moving}
 end
 local function tailCopy(out,v)
     out[1],out[2],out[3]=v[1],v[2],v[3]
@@ -2794,14 +3764,10 @@ local function tailTrial(site,goal,f)
     c[1],c[2],c[3]=a[1]+d*dx,a[2]+d*dy,a[3]+d*dz
     return true
 end
-local function tailEndpoints(item,over,a,b)
-    if item.bar then dynamicEndpoints(item.bar,over,a,b)
-    else tailCopy(a,item.a);tailCopy(b,item.b) end
-end
 local function validTail(p,items,over,pad)
     for index,v in ipairs(items) do
         local a,b=v.newA,v.newB
-        tailEndpoints(v,over,a,b)
+        if v.bar then dynamicEndpoints(v.bar,over,a,b) end
         local ax,ay,az=v.oldA[1],v.oldA[2],v.oldA[3]
         local bx,by,bz=v.oldB[1],v.oldB[2],v.oldB[3]
         local r=max(v.ra,v.rb)+pad
@@ -2842,7 +3808,9 @@ end
 local function validTailParticles(items,over,pad)
     for _,v in ipairs(items) do
         local a,b,s=v.newA,v.newB,v.target
-        dynamicEndpoints(v.bar,over,a,b)
+        -- Body checks run first. For a particle-only bar the first receiver
+        -- supplies the same pair to every later receiver in this trial.
+        if v.needsFrame then dynamicEndpoints(v.bar,over,a,b) end
         local oa,ob,os=v.oldA,v.oldB,v.oldTarget
         local nearby=true
         for axis=1,3 do
@@ -2867,19 +3835,22 @@ local function validTailParticles(items,over,pad)
 end
 -- Only orientations used by offset dynamic shapes are consumed inside the
 -- coupling loop. Publish all bone outputs after the last contact projection.
-local function publishOffsetFrames(ch,states,poses,over,first)
+local function publishOffsetFrames(ch,states,poses,over,first,trial)
     local frames=states.groupFrames
     if not frames then return end
     local last=#states
+    -- A recovery trial must use the tip rotation that writeOverrides will
+    -- publish on acceptance, including a guided chain with a pinned root.
+    local tipFrame=frames[last] and (ch.root_swing or trial and states.garmentFrames)
     for n=max(first-1,ch.root_swing and 1 or 2),last-1 do
-        if frames[n] or n==last-1 and ch.root_swing and frames[last] then
+        if frames[n] or n==last-1 and tipFrame then
             local parent,child=states[n],states[n+1]
             local f=child.animation or child
             local ax,ay,az=f.ux,f.uy,f.uz
             local x,y,z=direction(child[1]-parent[1],child[2]-parent[2],child[3]-parent[3],ax,ay,az)
             local i,j,k,w=swing(ax,ay,az,x,y,z)
             if frames[n] then multiply(over[parent.node],i,j,k,w,poses[parent.node]) end
-            if n==last-1 and ch.root_swing and frames[last] then multiply(over[child.node],i,j,k,w,poses[child.node]) end
+            if n==last-1 and tipFrame then multiply(over[child.node],i,j,k,w,poses[child.node]) end
         end
     end
 end
@@ -2888,19 +3859,33 @@ local function recoverTails(p,poses,over,dt)
     if not data then return end
     local active=false
     for _,site in ipairs(data.sites) do
-        local goal=(site.states.garmentFrames or site.states.branch or poses)[site.c.node]
-        local c=site.c
-        local dx,dy,dz=c[1]-goal[1],c[2]-goal[2],c[3]-goal[3]
-        site.try=site.states.tailTouched and dx*dx+dy*dy+dz*dz>1e-6
-        if site.try then tailCopy(site.oldB,site.b);tailCopy(site.oldC,c);active=true end
+        local states=site.states
+        local touched=states.lastTailContact
+        site.try=false
+        if touched then
+            local goal=(states.garmentFrames or states.branch or poses)[site.c.node]
+            local c=site.c
+            local dx,dy,dz=c[1]-goal[1],c[2]-goal[2],c[3]-goal[3]
+            if dx*dx+dy*dy+dz*dz>1e-6 then
+                site.try=true
+                tailCopy(site.oldB,site.b)
+                tailCopy(site.oldC,c)
+                active=true
+            end
+        end
     end
-    if not active then return end
+    if not active then
+        data.applied=nil
+        return
+    end
     for _,v in ipairs(data.checks) do
-        tailEndpoints(v,over,v.oldA,v.oldB)
+        if not v.bar then
+            tailCopy(v.oldA,v.newA)
+            tailCopy(v.oldB,v.newB)
+        end
         for _,id in ipairs(v.bodies) do v.gaps[id]=nil end
     end
     for _,v in ipairs(data.particles) do
-        dynamicEndpoints(v.bar,over,v.oldA,v.oldB)
         tailCopy(v.oldTarget,v.target);v.gap=nil
     end
     local accepted=false
@@ -2908,12 +3893,13 @@ local function recoverTails(p,poses,over,dt)
     for attempt=1,7 do
         for _,site in ipairs(data.sites) do
             if site.try then
-                if not tailTrial(site,(site.states.garmentFrames or site.states.branch or poses)[site.c.node],fraction) then
+                local target=site.states.garmentFrames or site.states.branch or poses
+                if not tailTrial(site,target[site.c.node],fraction*site.fade) then
                     tailCopy(site.b,site.oldB);tailCopy(site.c,site.oldC)
                 end
                 -- Candidate geometry reads positions from states. Only offset
                 -- shapes consume a rotation before this trial has been accepted.
-                publishOffsetFrames(site.ch,site.states,site.states.garmentFrames or site.states.branch or poses,over,#site.states-1)
+                publishOffsetFrames(site.ch,site.states,target,over,#site.states-1,true)
             end
         end
         if validTail(p,data.checks,over,.01) and validTailParticles(data.particles,over,.01) then accepted=true;break end
@@ -2926,14 +3912,14 @@ local function recoverTails(p,poses,over,dt)
             else
                 site.b.revision=site.b.revision+1;site.c.revision=site.c.revision+1
             end
-            writeOverrides(site.ch,site.states,poses,over)
+            if accepted or site.states.groupFrames then writeOverrides(site.ch,site.states,poses,over) end
         end
     end
     data.applied=accepted and fraction or 0
     if accepted then
-        for _,item in ipairs(data.checks) do
-            local bar=item.bar
-            if bar then dynamicEndpoints(bar,over,bar.lastA,bar.lastB) end
+        for _,item in ipairs(data.moving) do
+            tailCopy(item.bar.lastA,item.newA)
+            tailCopy(item.bar.lastB,item.newB)
         end
     end
 end
@@ -2946,7 +3932,12 @@ local function tailWeight(p,states,ch,target,dt,reset)
     local tailBias=0
     if p.tails and p.tailClock and states.lastTailContact and not reset then
         local elapsed=dt or 1/60
-        local remaining=max(0,1-(p.tailClock-states.lastTailContact)*6)
+        local remaining=1-(p.tailClock-states.lastTailContact)*6
+        if remaining<=0 then
+            states.lastTailContact=nil
+            return 0
+        end
+        states.tailSite.fade=remaining
         local node=ch.j[1][1][1]
         local last=p.sweepStart and p.sweepStart[node]
         if last then
@@ -3022,12 +4013,12 @@ end
 -- Cache a separating plane for each external sphere/capsule on this tick.
 -- The slop is smaller than the support margin; borderline cases still take
 -- the original closest-point operation and projection in authored order.
-local function revisitPoints(ch,states,p,inside,limit,start)
+local function revisitPoints(ch,states,p,inside,start)
     local points=states.pointList
     local contacts=points or (inside and states.active or activeContacts(states,p))
     if start and start>2 and points and points.clear then contacts=points.suffix[start] end
     local pushed,clear=false,false
-    for iteration=1,limit or 3 do
+    for iteration=1,2 do
         local touched=#states+1
         local first,dirty=#states+1,#states+1
         for i=1,#contacts do
@@ -3081,7 +4072,7 @@ local function revisitPoints(ch,states,p,inside,limit,start)
             clear=touched>#states
             break
         end
-        if not fitChain(ch,states,first,true) then states.unchecked=true;break end
+        if not fitChain(ch,states,first,true) or iteration==2 then states.unchecked=true;break end
         -- Only this suffix was refitted. A swept point stays in the
         -- suffix even if this particular projection did not move it.
         if not points then activeContacts(states,p,dirty)
@@ -3099,7 +4090,8 @@ local function offsetStripRows(p)
     for _,bar in ipairs(p.dynamic) do
         if not bar.atJoints then
             local c=bar.shape
-            required[c[1]],required[c[2]]=true,true
+            if bar.rotateA then required[c[1]]=true end
+            if bar.rotateB then required[c[2]]=true end
         end
     end
     for _,row in ipairs(p.stripRows) do
@@ -3130,7 +4122,7 @@ end
 -- Attachments and driven roots can consume another chain's output mid-pass.
 -- Every linked profile gets a schedule. When chains read provisional frames
 -- keep their authored order, but compute intermediate rotations only for
--- actual readers. Off-centre capsules need both endpoint orientations.
+-- actual readers. Only displaced ends need the attachment orientation.
 local function bindLinkSchedule(p,over)
     local driven,required={},{}
     local ordered=p.def.nested
@@ -3160,7 +4152,8 @@ local function bindLinkSchedule(p,over)
 
     for _,bar in ipairs(p.dynamic or {}) do
         if not bar.atJoints then
-            required[bar.shape[1]],required[bar.shape[2]]=true,true
+            if bar.rotateA then required[bar.shape[1]]=true end
+            if bar.rotateB then required[bar.shape[2]]=true end
         end
     end
     p.deferred={}
@@ -3188,7 +4181,7 @@ local function finishOrdered(p,poses,over)
         end
         writeOverrides(ch,states,poses,over)
     end
-    stripFrames(p,poses,over)
+    -- The caller publishes strip twist from the final particle history.
     for _,n in ipairs(p.deferred) do
         for _,k in ipairs(p.chains[n]) do
             k[1],k[2],k[3]=k.savedX,k.savedY,k.savedZ
@@ -3261,12 +4254,7 @@ local function bindIslands(p)
 end
 
 -- A bridge can feed a correction through both endpoint chains into another
--- receiver, or through a single owner into multiple receiver chains. A full
--- convergence loop can then spend every visit undoing a length or angle fit.
--- Use the swept visit and one terminal correction for these coupled contacts.
--- The visible sample can spend a final contact-only visit on a remaining
--- overlap, without applying the link gains a third time.
--- A pair of locally interacting chains keeps its ordinary convergence path.
+-- receiver, or through a single owner into multiple receiver chains.
 local function spansChains(bar)
     local a,b=bar.ownerA.dynamicChain,bar.ownerB.dynamicChain
     for i=1,#bar.hits do
@@ -3280,22 +4268,18 @@ local function spansChains(bar)
 end
 
 local function dynamicPassLimit(p)
-    if not p.dynamic then return 2 end
-    if not p.dynamicPasses then
-        local localBars={}
-        for _,bar in ipairs(p.activeDynamic) do
-            if not spansChains(bar) then localBars[#localBars+1]=bar end
+    local rounds=p.frameRounds or 2
+    -- A fixed/display pair may have just one visit apiece. Compound the
+    -- remaining error twice, keeping each authored displacement limit.
+    -- Only the instance rows change. Restore them on a full two-pass tick.
+    if p.links and rounds~=(p.linkRounds or 2) then
+        for _,row in ipairs(p.links) do
+            local strength=row.source[3]
+            row.strength=rounds==1 and strength>0 and strength<1 and strength*(2-strength) or strength
         end
-        p.bridgePasses=p.live and 3 or 2
-        p.dynamicPasses=#localBars==0 and p.bridgePasses or 16
-        -- Mixed schedules may contain unrelated local contacts. Keep visiting
-        -- them after the bridges finish, without changing their authored order.
-        if #localBars>0 and #localBars<#p.activeDynamic then
-            p.revisitBars=localBars
-        end
+        p.linkRounds=rounds
     end
-    if p.revisitBars then p.barPass=0 end
-    return p.dynamicPasses
+    return rounds
 end
 
 -- A sub-threshold projection still updates particle history and strip twist.
@@ -3311,6 +4295,7 @@ local function solveIslands(p,poses,over,reset)
             states.stable=false
         end
     end
+    p.provisional=nil
     local fitted,partial=false,false
     local passes=dynamicPassLimit(p)
     for pass=1,passes do
@@ -3319,8 +4304,7 @@ local function solveIslands(p,poses,over,reset)
             local group=groups[g]
             if not group.sleeping then
                 local peak=0
-                local linkCount=pass<=2 and #group.links or 0
-                for i=1,linkCount do
+                for i=1,#group.links do
                     local row=group.links[i]
                     local moved=linkProjection(row,poses)
                     if moved>peak then peak=moved end
@@ -3337,7 +4321,6 @@ local function solveIslands(p,poses,over,reset)
         if p.dynamic then
             contact=projectDynamic(p,over,pass==1 and not reset and sweptImpact)
             residual=max(residual,contact)
-            if pass==2 and passes==3 and contact<=1e-5 then passes=2 end
         end
         if residual<1e-6 then
             partial=true
@@ -3351,11 +4334,7 @@ local function solveIslands(p,poses,over,reset)
                 local stable=quiet
                 for i=1,#group.chains do
                     local states=group.chains[i]
-                    -- After the last link visit only a capsule impulse can
-                    -- disturb an exactly stable point chain. Sweep witnesses
-                    -- and partial fits never mark their chain stable.
-                    local waiting=group.hasCapsules and pass>2 and not states.dynamicDirty
-                    if not (waiting and p.live) and (not states.stable or not (quiet or waiting)) then
+                    if not states.stable or not quiet then
                         states.dynamicDirty=nil
                         local ch=states.chain
                         local changed,pushed,inside
@@ -3388,20 +4367,17 @@ local function solveIslands(p,poses,over,reset)
                     writeOverrides(p.order[n],p.chains[n],poses,over)
                 end
             end
-            if #p.offsetRows>0 and not stripFrames(p,poses,over,true,p.offsetRows) then
-                -- A collapsed width inherits the ordinary swing for this pass.
-                for n,ch in ipairs(p.order) do writeOverrides(ch,p.chains[n],poses,over) end
-                stripFrames(p,poses,over,false,p.offsetRows)
-            end
+            if #p.offsetRows>0 then stripFrames(p,poses,over,true,p.offsetRows) end
         end
     end
     local positions=p.stream and not p.display and not reset
     -- A first sub-threshold visit changes history only. Deferred display
     -- rotations must still be computed from the last complete positions.
     -- Offset groups also need their strip rotations on the fixed clock.
-    -- Publish directly when every width is valid, avoiding a redundant swing.
+    -- Publish directly, including a local swing for each collapsed width.
     if fitted and (p.offsetRows or p.stream and p.display) and not reset and not partial
-        and #p.stripRows>0 and stripFrames(p,poses,over,true) then
+        and #p.stripRows>0 then
+        stripFrames(p,poses,over,true)
         for n,ch in ipairs(p.order) do
             if not p.chains[n].stripOutput then writeOverrides(ch,p.chains[n],poses,over) end
         end
@@ -3409,6 +4385,7 @@ local function solveIslands(p,poses,over,reset)
         return
     end
     if fitted or (p.stream and p.display and not reset) then
+        local moved=false
         for n,ch in ipairs(p.order) do
             local states=p.chains[n]
             local first=ch.root_swing and 1 or 2
@@ -3416,6 +4393,7 @@ local function solveIslands(p,poses,over,reset)
                 for i=first,#states do
                     local k=states[i]
                     local out=over[k.node]
+                    if k[1]~=out[1] or k[2]~=out[2] or k[3]~=out[3] then moved=true end
                     k.savedX,k.savedY,k.savedZ=k[1],k[2],k[3]
                     k[1],k[2],k[3]=out[1],out[2],out[3]
                 end
@@ -3425,7 +4403,7 @@ local function solveIslands(p,poses,over,reset)
         if partial then
             -- If the final tiny correction collapses a width, keep the twist
             -- of the last full fit, just like the sequential offset solver.
-            if p.offsetRows then stripFrames(p,poses,over) end
+            if moved and p.offsetRows then stripFrames(p,poses,over) end
             for n,ch in ipairs(p.order) do
                 local states=p.chains[n]
                 for i=ch.root_swing and 1 or 2,#states do
@@ -3437,6 +4415,349 @@ local function solveIslands(p,poses,over,reset)
     end
     if not positions then stripFrames(p,poses,over) end
     rememberDynamic(p,over)
+end
+
+-- A unit can contain only part of another unit's garment. Number chains by
+-- first use in the projection program, independent of SDK storage order.
+-- Never reorder the constraints themselves: their execution order matters.
+-- The short string is just a bucket key. Compare the entire joint program
+-- and the actual driven frames before borrowing any output.
+local function componentSignature(g,names)
+    if not g.stream or g.dynamic or g.live or #g.links==0 then return end
+    local chains,order,index,signature={},{},{},{}
+    local function include(states)
+        if not index[states] then
+            chains[#chains+1]=states
+            index[states]=#chains
+        end
+    end
+    for _,row in ipairs(g.links) do
+        if #row.source[6]>0 then return end
+        include(row.a)
+        include(row.b)
+    end
+    for n,states in ipairs(g.chains) do
+        -- Sweep witnesses, contacts and attachments own additional history.
+        if #states.groups>0 then return end
+        include(states)
+        order[index[states]]=g.order[n]
+    end
+    local particles,writable={},{}
+    for n,states in ipairs(chains) do
+        for i=1,#states do
+            local name=names[states[i].node]
+            if not name then return end
+            signature[#signature+1]=#name..'/'..name
+            particles[#particles+1]=states[i]
+            writable[#particles]=i>1 or order[n].root_swing
+        end
+        signature[#signature+1]=';'
+    end
+    for _,row in ipairs(g.links) do
+        signature[#signature+1]=index[row.a]..'/'..index[row.b]..';'
+    end
+    g.snapshotChains,g.snapshotOrder=chains,order
+    g.particles,g.writable=particles,writable
+    return table.concat(signature)
+end
+
+local function equalSettings(a,b,omit)
+    if a==b then return true end
+    if type(a)~='table' or type(b)~='table' then return false end
+    for k,v in pairs(a) do
+        if k~=omit and not equalSettings(v,b[k]) then return false end
+    end
+    for k in pairs(b) do
+        if k~=omit and a[k]==nil then return false end
+    end
+    return true
+end
+
+local function equalProgram(a,b)
+    if a.direct~=b.direct or a.display~=b.display then return false end
+    if a.linkSchedule~=b.linkSchedule or a.guided~=b.guided or a.fixed~=b.fixed then return false end
+    for n,ch in ipairs(a.snapshotOrder) do
+        local other=b.snapshotOrder[n]
+        if (a.snapshotChains[n].garmentFrames~=nil)~=(b.snapshotChains[n].garmentFrames~=nil) then return false end
+        if not equalSettings(ch,other,'j') then return false end
+        for i,j in ipairs(ch.j) do
+            if not equalSettings(j,other.j[i],1) then return false end
+        end
+    end
+    for n,row in ipairs(a.links) do
+        local x,y=row.source,b.links[n].source
+        for i=3,5 do if x[i]~=y[i] then return false end end
+    end
+    return true
+end
+
+-- When a part leaves the actor for one frame, the two clocks lose their
+-- shared history token. Retain the exact inputs to the next integration so
+-- identical trajectories can rejoin. Never infer equality from poses alone.
+local function priorSample(g,tick)
+    local samples=g.prior or {}
+    g.prior=samples
+    local prior=samples[tick] or {}
+    samples[tick]=prior
+    local particles,display,n=g.particles,g.display,0
+    for i=1,#particles do
+        local k=particles[i]
+        prior[n+1],prior[n+2],prior[n+3]=k[1],k[2],k[3]
+        if display then
+            prior[n+4],prior[n+5],prior[n+6]=k.requestX,k.requestY,k.requestZ
+            n=n+6
+        else
+            prior[n+4],prior[n+5],prior[n+6]=k[7],k[8],k[9]
+            prior[n+7],prior[n+8],prior[n+9]=k.vx,k.vy,k.vz
+            n=n+9
+        end
+    end
+    return prior
+end
+
+local function sameFrames(g,targets,over,entry)
+    if entry.rounds~=g.frameRounds then return false end
+    local peer=entry.group
+    if g.peer~=peer.programId then
+        if not equalProgram(g,peer) then return false end
+        g.peer=peer.programId
+    end
+    local prior=entry.prior
+    if g.history and g.history==entry.before then prior=nil end
+    local particles,other,frames=g.particles,entry.particles,entry.targets
+    local display,offset=g.display,0
+    for i=1,#particles do
+        local k,state=particles[i],other[i]
+        if prior then
+            if k[1]~=prior[offset+1] or k[2]~=prior[offset+2] or k[3]~=prior[offset+3] then return false end
+            if display then
+                if k.requestX~=prior[offset+4] or k.requestY~=prior[offset+5] or k.requestZ~=prior[offset+6] then
+                    return false
+                end
+                offset=offset+6
+            else
+                if k[7]~=prior[offset+4] or k[8]~=prior[offset+5] or k[9]~=prior[offset+6]
+                    or k.vx~=prior[offset+7] or k.vy~=prior[offset+8] or k.vz~=prior[offset+9] then
+                    return false
+                end
+                offset=offset+9
+            end
+        end
+        local a,b=targets[k.node],frames[state.node]
+        if a~=b and (a[1]~=b[1] or a[2]~=b[2] or a[3]~=b[3] or a[4]~=b[4]
+            or a[5]~=b[5] or a[6]~=b[6] or a[7]~=b[7]) then return false end
+        if display then
+            local request=over[k.node] or a
+            if request[1]~=state.requestX or request[2]~=state.requestY or request[3]~=state.requestZ then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+-- Carry the actual Verlet history across a split, not a pointer to another
+-- unit's scratch buffer. Edge axes are rebuilt from the next input sample.
+local function adoptComponent(g,over,entry)
+    local particles,other,outputs=g.particles,entry.particles,entry.over
+    local writable,display=g.writable,g.display
+    for i=1,#particles do
+        local k,src=particles[i],other[i]
+        k[1],k[2],k[3]=src[1],src[2],src[3]
+        if display then
+            k.requestX,k.requestY,k.requestZ=src.requestX,src.requestY,src.requestZ
+        else
+            k[7],k[8],k[9]=src[7],src[8],src[9]
+            k.vx,k.vy,k.vz=src.vx,src.vy,src.vz
+        end
+        if over and outputs and writable[i] then
+            local dst,out=over[k.node],outputs[src.node]
+            dst[1],dst[2],dst[3]=out[1],out[2],out[3]
+            dst[4],dst[5],dst[6],dst[7]=out[4],out[5],out[6],out[7]
+        end
+    end
+end
+
+-- A complete independent view can also reuse the final local transforms.
+-- Require the real parent edges, including the external frame of each root.
+-- Attached chains and passive helpers keep their own output hierarchy.
+local function outputMap(p,g)
+    if not p.allStream or #g.chains~=#p.chains or p.def.nested then return end
+    local parents,indices={},{}
+    for _,b in ipairs(p.def.localBones) do
+        if b[7] then return end
+        parents[b[1]]=b[2]
+    end
+    local count=0
+    for _,ch in ipairs(g.order) do
+        if ch.attach or ch.root_swing then return end
+        for i=2,#ch.j do
+            if parents[ch.j[i][1][1]]~=ch.j[i-1][1][1] then return end
+            count=count+1
+        end
+    end
+    if count~=#p.def.localBones then return end
+    for i,state in ipairs(g.particles) do
+        if g.writable[i] then indices[state.node]=i end
+    end
+    return indices
+end
+
+local generation=0
+local function borrowComponents(p,targets,over,reset)
+    local bucket=p.bucket
+    if bucket and not p.borrowable then
+        local names={}
+        for _,row in ipairs(p.def.guards or {}) do names[row[1]]=row[2] end
+        for _,b in ipairs(p.def.localBones) do names[b[1]]=b[6] end
+        p.borrowable={}
+        for _,g in ipairs(p.schedules) do
+            g.signature=componentSignature(g,names)
+            if g.signature then
+                g.programId={}
+                g.fixed=p.def.fixed_dt or 1/60
+                p.borrowable[#p.borrowable+1]=g
+                if #p.schedules==1 and p.allStream and #g.chains==#p.chains then
+                    p.whole=g
+                    if p.display then g.outputMap=outputMap(p,g) end
+                end
+            end
+        end
+    end
+    p.bucket=nil
+    if not p.borrowable then return end
+    for _,g in ipairs(p.borrowable) do
+        g.frameRounds=p.frameRounds
+        local before=g.history
+        local entry=bucket and bucket[g.signature]
+        g.record,g.replay=nil,nil
+        while entry do
+            if sameFrames(g,targets,over,entry) then break end
+            entry=bucket[entry]
+        end
+        local reuse=entry~=nil
+        if entry then
+            adoptComponent(g,over,entry)
+            if g.outputMap and entry.group.outputMap and not reset then
+                if entry.group.published==entry.history then g.replay=entry.group.writes end
+            end
+            g.history=entry.history
+        else
+            g.history=nil
+            if bucket then
+                generation=generation+1
+                g.history=generation
+                local tick=p.saveTick or 0
+                local prior=not reset and priorSample(g,tick)
+                local records=g.records or {}
+                g.records=records
+                local record=records[tick] or {group=g}
+                records[tick]=record
+                record.particles,record.targets=g.particles,targets
+                record.over=(reset or g.display or not g.direct) and over
+                record.history,record.before=generation,before
+                record.bucket,record.rounds,record.prior=bucket,p.frameRounds,prior
+                g.record=record
+            end
+        end
+        g.borrowed=reuse
+        for _,states in ipairs(g.chains) do states.borrowed=reuse end
+    end
+end
+
+-- Interpolated targets and world overrides are reused by the next tick.
+-- Store only the compact particle rows of intermediate shared components.
+local function saveComponent(g,tick)
+    local record=g.record
+    if not record then return end
+    g.record=nil
+    -- Never offer unprojected state, even to another matching group in this unit.
+    local bucket=record.bucket
+    record.bucket=nil
+    -- The collision chain belongs to this tick, not to a long-lived part.
+    bucket[record]=bucket[g.signature]
+    bucket[g.signature]=record
+    if not tick then return end
+    local pool=g.pool or {}
+    g.pool=pool
+    local slot=pool[tick]
+    if not slot then
+        slot={particles={},targets={},over={}}
+        pool[tick]=slot
+        for i,state in ipairs(g.particles) do
+            slot.particles[i]={node=state.node}
+            slot.targets[state.node],slot.over[state.node]={},{}
+        end
+    end
+    for i,state in ipairs(g.particles) do
+        local id,k=state.node,slot.particles[i]
+        k[1],k[2],k[3]=state[1],state[2],state[3]
+        k[7],k[8],k[9]=state[7],state[8],state[9]
+        k.vx,k.vy,k.vz=state.vx,state.vy,state.vz
+        local target,src=slot.targets[id],record.targets[id]
+        local out,row=slot.over[id],record.over and record.over[id]
+        for j=1,7 do target[j]=src[j] end
+        if row then for j=1,7 do out[j]=row[j] end end
+    end
+    record.particles,record.targets,record.over=slot.particles,slot.targets,record.over and slot.over
+end
+
+-- On a regular aligned tick, identical independent views need just one
+-- root-space conversion and one display pass. Keep private Verlet and output
+-- histories so the very next tick can split, change actor or interpolate.
+function M.followView(s,pose,scope)
+    local fixed,shown=s.sim.profiles[1],s.display.profiles[1]
+    local g,view=fixed.whole,shown.whole
+    if not (view and view.outputMap and g and g.history and view.history) then return end
+    local leader=scope.completed and scope.completed[g.signature]
+    if not leader then return end
+    local a,b=leader.sim.profiles[1].whole,leader.display.profiles[1].whole
+    if g.peer~=a.programId or view.peer~=b.programId or b.published~=b.history then return end
+    local saved,visible=a.records[0],b.records[0]
+    if saved.before~=g.history or visible.before~=view.history then return end
+    if not s.garment.sameTargets(fixed,pose,leader.sim.profiles[1],leader.previous) then return end
+    -- The most recent fixed anchor is the base of display interpolation.
+    -- Equal particles alone do not certify it after a split between clocks.
+    local src,dst=a.particles,g.particles
+    local prior,other=s.current,leader.prior
+    if s.copiedAnchor~=saved.before then
+        for i=1,#dst do
+            if g.writable[i] then
+                local x,y=prior[dst[i].node],other[src[i].node]
+                if x[1]~=y[1] or x[2]~=y[2] or x[3]~=y[3] then return end
+            end
+        end
+    end
+    s.copiedAnchor=saved.history
+    local current=s.older or {}
+    for i=1,#dst do
+        if g.writable[i] then
+            local id=dst[i].node
+            local x,y=current[id] or {},leader.current[src[i].node]
+            x[1],x[2],x[3],x[4]=y[1],y[2],y[3],nil
+            current[id]=x
+        end
+    end
+    s.older,s.prior,s.current=s.prior,prior,current
+    adoptComponent(g,nil,saved)
+    adoptComponent(view,nil,visible)
+    fixed.targets,shown.targets=nil,nil
+    g.history,view.history=saved.history,visible.history
+    view.replay=b.writes
+    s.previous,s.lastFixed,s.nearTick=pose,pose,true
+    return true
+end
+
+function M.componentTick(obj,scope,tick,intermediate)
+    local p=obj.profiles[1]
+    if not p.schedules then return end
+    local bucket
+    if scope and scope.components and not obj.live then
+        bucket=scope[-tick-1]
+        if not bucket then bucket={};scope[-tick-1]=bucket end
+    end
+    p.bucket=bucket
+    p.saveTick=intermediate and bucket and tick
 end
 
 -- Only compliant strips use compounded gains. Other constraints use the
@@ -3464,7 +4785,7 @@ local function compactCapsules(def)
     if not def.dynamic or #def.dynamic==0 then return false end
     local strip={}
     local function include(chain)
-        if #chain.j>6 or (chain.segment_count or 0)>0 then return false end
+        if (chain.segment_count or 0)>0 then return false end
         for i=2,#chain.j do
             local joint=chain.j[i]
             if joint[11] then return false end
@@ -3522,10 +4843,6 @@ end
 local function projectStripCapsules(p,over,sweep)
     local peak=0
     local active=p.activeDynamic
-    if p.revisitBars then
-        p.barPass=p.barPass+1
-        if p.barPass>p.bridgePasses then active=p.revisitBars end
-    end
     for n=1,#active do
         local bar=active[n]
         local a,b=bar.a,bar.b
@@ -3543,49 +4860,8 @@ local function projectStripCapsules(p,over,sweep)
             a[1],a[2],a[3]=u[1]+bar.ax,u[2]+bar.ay,u[3]+bar.az
             b[1],b[2],b[3]=v[1]+bar.bx,v[2]+bar.by,v[3]+bar.bz
         end
-        local dx,dy,dz=b[1]-a[1],b[2]-a[2],b[3]-a[3]
-        local l2=dx*dx+dy*dy+dz*dz
-        local hits,radii=bar.hits,bar.radii
-        for i=1,#hits do
-            local s=hits[i].state
-            local radius=radii[i]
-            -- A clamped segment cannot enter a sphere if its ends
-            -- are both outside the same face of its bounding cube.
-            local x,y,z=s[1]-a[1],s[2]-a[2],s[3]-a[3]
-            if (z<radius or z-dz<radius) and (z> -radius or z-dz> -radius)
-                and (x<radius or x-dx<radius) and (x> -radius or x-dx> -radius)
-                and (y<radius or y-dy<radius) and (y> -radius or y-dy> -radius) then
-                local t=l2>1e-14 and (x*dx+y*dy+z*dz)/l2 or 0
-                if t>1 then t=1 elseif t<0 then t=0 end
-                x,y,z=x-t*dx,y-t*dy,z-t*dz
-                local d2=x*x+y*y+z*z
-                if d2<radius*radius then
-                    local distance=sqrt(d2)
-                    if distance>1e-9 then
-                        x,y,z=x/distance,y/distance,z/distance
-                    else
-                        local normal=orthogonal(unit({dx,dy,dz},{0,1,0}))
-                        x,y,z=normal[1],normal[2],normal[3]
-                    end
-                    -- Some separation is lost when both chains regain their
-                    -- lengths. Bound the extra impulse on deep contacts.
-                    local depth=radius-distance
-                    if not p.dynamicOnly then
-                        depth=depth+min(.005,.4*depth)
-                    elseif not sweep then
-                        -- Repeat hits lose part of the separation during
-                        -- length fitting. Limit the extra displacement on
-                        -- the fixed clock, which seeds the next prediction.
-                        if p.display then depth=depth+min(.0015,.65*depth)
-                        else depth=depth+min(.0008,.2*depth) end
-                    end
-                    local delta=pushDynamic(bar,t,-x,-y,-z,depth,s)
-                    if delta>peak then peak=delta end
-                    dx,dy,dz=b[1]-a[1],b[2]-a[2],b[3]-a[3]
-                    l2=dx*dx+dy*dy+dz*dz
-                end
-            end
-        end
+        local pushed=projectOuterParticles(bar,p,true,sweep)
+        if pushed>peak then peak=pushed end
         for i=1,#bar.bodies do
             local id=bar.bodies[i]
             local delta=dynamicBody(bar,p.cols[id],p.oldCols[id],sweep,bar.witnesses[id])
@@ -3659,6 +4935,13 @@ function M.canSampleStrips(def)
     return true,compact,required
 end
 
+-- A common sampler does not imply a common teleport or simulation clock.
+-- Keep histories together exactly where a pose or contact is shared.
+function M.contactViews(def,unit)
+    if not (def.dynamic or def.links) then return end
+    return poseViews(def,false,false,unit)
+end
+
 -- Combine the attenuation of sixteen small corrections into fewer passes.
 -- The cap keeps adjacent edges from overcorrecting a shared point. A reset
 -- uses the authored strengths, also with at most two link projections.
@@ -3725,7 +5008,8 @@ end
 local function solveStrips(p,poses,over,positionsOnly)
     if not p.movable then prepareStrips(p) end
     local links,movable=p.relaxation,p.movable
-    local passes=p.stripPasses
+    local rounds=dynamicPassLimit(p)
+    local passes=min(rounds,p.stripPasses)
     -- Stop on the applied correction. The first visit always sweeps the
     -- entire step and the dirty suffixes are fitted even on the last pass.
     local stop=p.capsuleStop
@@ -3735,18 +5019,24 @@ local function solveStrips(p,poses,over,positionsOnly)
         p.projectingStrips=true
         if rows then startCapsuleFrames(rows,poses,over) end
     end
-    for pass=1,dynamicPassLimit(p) do
+    for pass=1,rounds do
         local peak=0
         local more=false
         if pass<=passes then
             for i=1,#links do
                 local row=links[i]
                 if pass<=row.passes and (pass==1 or not row.settled) then
-                    local residual=linkProjection(row,poses,row.combined)
+                    local gain=row.combined
+                    local last=row.passes
+                    if rounds==1 and last>1 then
+                        gain=min(.9,gain*(2-gain))
+                        last=1
+                    end
+                    local residual=linkProjection(row,poses,gain)
                     if row.refine then row.settled=residual<=.0015 end
-                    if compact and not row.settled and pass<row.passes then more=true end
+                    if compact and not row.settled and pass<last then more=true end
                     if residual>0 then
-                        row.a.linkMoved,row.b.linkMoved=row.passes,row.passes
+                        row.a.linkMoved,row.b.linkMoved=last,last
                         if residual>peak then peak=residual end
                     end
                 end
@@ -3759,7 +5049,7 @@ local function solveStrips(p,poses,over,positionsOnly)
             dynamic=projectStripCapsules(p,over,pass==1 and sweptImpact)
             -- Restore visible widths on contact without repeating the
             -- diagonal constraints against the capsule correction.
-            if p.display and pass==1 and dynamic>stop then
+            if p.display and pass<rounds and dynamic>stop then
                 for i=1,#links do
                     local row=links[i]
                     if row.width and linkProjection(row.width,poses)>0 then
@@ -3787,7 +5077,7 @@ local function solveStrips(p,poses,over,positionsOnly)
                     if #states.groups>0 then
                         -- Finish only contacts that are still pushing on the
                         -- last strip projection. No extra whole-chain sweep.
-                        revisitPoints(ch,states,p,inside,states.linkMoved==pass and 9 or 3,first)
+                        revisitPoints(ch,states,p,inside,first)
                     end
                 else
                     fitChain(ch,states,first)
@@ -3810,25 +5100,17 @@ local function solveStrips(p,poses,over,positionsOnly)
         -- Reconstruct twist for the final history on both clocks.
         if positionsOnly and rows and p.dynamicOnly then
             startCapsuleFrames(rows,poses,over)
-        elseif positionsOnly and rows and not stripFrames(p,poses,over,true,rows) then
-            startCapsuleFrames(rows,poses,over)
-            stripFrames(p,poses,over,false,rows)
+        elseif positionsOnly and rows then
+            stripFrames(p,poses,over,true,rows)
         end
     end
     if not positionsOnly then
-        -- Strip frames replace swing rotations, except when a width collapses.
-        -- Reconstruct the ordinary fallback only for that exceptional pose.
+        -- A strip row writes its own swing when the width collapses.
         for n=1,#p.chains do
             local states=p.chains[n]
             if not states.strip then writeOverrides(p.order[n],states,poses,over) end
         end
-        if not p.dynamicOnly and not stripFrames(p,poses,over,true) then
-            for n=1,#p.chains do
-                local states=p.chains[n]
-                if states.strip then writeOverrides(p.order[n],states,poses,over) end
-            end
-            stripFrames(p,poses,over)
-        end
+        if not p.dynamicOnly then stripFrames(p,poses,over,true) end
     end
     rememberDynamic(p,over)
 end
@@ -3845,7 +5127,7 @@ local function prepareGuidedLinks(obj,p,targets,fixed)
                 for _,bar in ipairs(p.dynamic) do
                     if not bar.atJoints then
                         for _,owner in ipairs({bar.ownerA,bar.ownerB}) do
-                            if not seen[owner] then
+                            if owner.rotationReaders and not seen[owner] then
                                 local chain,index=owner.dynamicChain,owner.dynamicIndex
                                 local peer=chain[index<#chain and index+1 or index-1]
                                 p.offsetRows[#p.offsetRows+1]={owner,peer,nil,nil,owner.node}
@@ -3881,14 +5163,14 @@ local function resolveStripPoints(ch,states,p,reset)
     end
     if points==nil then
         points=false
-        if #states.groups<=2 and #states<=6 and (ch.segment_count or 0)==0 then
+        if (ch.segment_count or 0)==0 then
             points={}
             for i,group in ipairs(states.groups) do
                 local layout=states.contactGroups[i]
                 local c=p.cols[group.collider]
                 if not layout or c.inside or c[9]==2 then points=false;break end
                 for _,pair in ipairs(layout) do
-                    if pair.useEdge or ch.j[pair.node][11] then points=false;break end
+                    if pair.useEdge or ch.j[pair.node][11] or #points>=24 then points=false;break end
                     points[#points+1]=pair
                 end
                 if not points then break end
@@ -3931,15 +5213,19 @@ local function resolveStripPoints(ch,states,p,reset)
     -- The sweep already measured every candidate at this pose. A
     -- later link or capsule push still revisits the entire point list.
     points.clear=not pending
-    if pending then revisitPoints(ch,states,p,false,16) end
+    if pending then revisitPoints(ch,states,p,false) end
 end
 
 -- Build the guided pose once for both clocks. The fixed pass needs
 -- provisional rotations only for the offset capsule attachments.
 local function directStep(obj,raw,reset,fitGroups)
     local p=obj.profiles[1]
-    local targets=obj.garment.targets(raw)
+    local targets=obj.garment.targets(raw,p)
     p.targets=targets
+    if p.bucket or p.borrowable then
+        borrowComponents(p,targets,obj.overrides,reset)
+        if p.directGroup.borrowed then return reset and obj.overrides or obj.direct end
+    end
     collider_points(p,raw)
     for n=1,#p.chains do
         local ch,states=p.order[n],p.chains[n]
@@ -3956,6 +5242,7 @@ local function directStep(obj,raw,reset,fitGroups)
     else
         solveStrips(p,targets,obj.overrides,not obj.live)
     end
+    if p.directGroup and p.directGroup.record then saveComponent(p.directGroup,p.saveTick) end
     return (reset or obj.live) and obj.overrides or obj.direct
 end
 
@@ -3964,15 +5251,17 @@ local function directDisplay(obj,raw,over,reset,sameSample,dt)
     local fixed=sameSample and sameSample.profiles[1]
     if reset then
         p.tailClock=nil
-        if p.dynamicOnly and p.def.tailRecovery and not p.tailsChecked then
-            p.tails=tailSetup(p,p.def.tailRecovery)
-            p.tailsChecked=true
-        end
     elseif p.tails then
         p.tailClock=(p.tailClock or 0)+(dt or 1/60)
     end
+    local targets=fixed and fixed.targets or obj.garment.targets(raw,p)
+    if p.bucket or p.borrowable then
+        borrowComponents(p,targets,over,reset)
+        if p.directGroup.borrowed then return over end
+    end
+    -- Borrowing advances particles, not the fixed sampler's edge caches.
+    if fixed and fixed.directGroup and fixed.directGroup.borrowed then fixed=nil end
     collider_points(p,raw,fixed)
-    local targets=fixed and fixed.targets or obj.garment.targets(raw)
     for n=1,#p.chains do
         local ch,states=p.order[n],p.chains[n]
         states.garmentFrames=targets
@@ -4015,6 +5304,7 @@ local function directDisplay(obj,raw,over,reset,sameSample,dt)
     else
         rememberDynamic(p,over)
     end
+    if p.directGroup and p.directGroup.record then saveComponent(p.directGroup) end
     return over
 end
 
@@ -4068,12 +5358,43 @@ end
 -- contact history and display extrapolation on both paths.
 function M.bindIndependent(s)
     local sim,display=s.sim,s.display
-    if sim.direct or not (s.def.links or (s.garment and s.def.dynamic)) then return end
+    -- Only a display solver with valid recovery sites needs a second clock.
+    sim.profiles[1].tailRecovery=display.profiles[1].tails~=nil
     local p,q=sim.profiles[1],display.profiles[1]
+    if not p.coupled then
+        -- An isolated garment strand still uses its full display sample.
+        if not s.garment then return end
+        local swept=false
+        for _,ch in ipairs(p.order) do
+            if (ch.segment_count or 0)>0 then swept=true;break end
+        end
+        -- Pure-point garments may build independent targets once too. Keep
+        -- their original continuous contact history and display correction.
+        if not swept and not p.def.contactSubset then
+            p.pointProfile,q.pointProfile=true,true
+        end
+    end
+    if sim.direct then
+        -- The direct sampler already owns a complete pose component. Keep
+        -- its guided projection, sharing only the two completed samples.
+        if s.def.links and not s.def.dynamic then
+            for _,profile in ipairs({p,q}) do
+                bindLinks(profile)
+                profile.directGroup={direct=true,stream=true,display=profile.display,
+                    chains=profile.chains,order=profile.order,links=profile.links}
+                profile.schedules={profile.directGroup}
+            end
+        end
+        return
+    end
     local groups,views
-    if s.def.links then
-        bindLinks(p)
-        bindLinks(q)
+    if p.coupled and (s.def.links or not p.dynamicOnly) then
+        if s.def.links then
+            bindLinks(p)
+            bindLinks(q)
+        else
+            p.links,p.stripRows,q.links,q.stripRows={},{},{},{}
+        end
         p.schedules,groups=prepareSchedules(p,sim.overrides)
         q.schedules,views=prepareSchedules(q,sim.overrides)
     else
@@ -4104,65 +5425,93 @@ function M.bindIndependent(s)
     local owner={}
     for _,g in ipairs(groups) do
         for _,ch in ipairs(g.order) do
+            -- Even within one constraint group a child can read a solved
+            -- parent before projection. Track writers by chain, not group.
+            if ch.attach then reader[ch.attach]=true end
+            if not ch.root_swing then reader[ch.j[1][1][1]]=true end
             for j=ch.root_swing and 1 or 2,#ch.j do
                 local id=ch.j[j][1][1]
                 if owner[id] then reader[id]=true end
-                owner[id]=g
+                owner[id]=ch
             end
         end
     end
+    local inherited={}
     for i=#s.def.localBones,1,-1 do
         local b=s.def.localBones[i]
+        if inherited[b[1]] or not owner[b[1]] or owner[b[1]]~=owner[b[2]] then
+            inherited[b[2]]=true
+        end
         if reader[b[1]] or not owner[b[1]] or owner[b[1]]~=owner[b[2]] then
             reader[b[2]]=true
         end
     end
-    local function independent(g)
-        if g.nested then return false end
-        for _,ch in ipairs(g.order) do
-            local first=ch.root_swing and 1 or 2
-            local parent=ch.j[1][1][1]
-            if first==2 and not external[parent] then return false end
-            for i=first,#ch.j do
-                local id=ch.j[i][1][1]
-                local b=bones[id]
-                if not b or reader[id] or b[7] then return false end
-                if i==1 then
-                    if not external[b[2]] then return false end
-                elseif b[2]~=parent then return false end
-                if b[5] then
-                    for _,input in ipairs(s.def.rules[b[5]].inputs) do
-                        if not external[input[1]] or not external[input[2]] then return false end
-                    end
+    local function independent(ch)
+        if ch.attach then return false end
+        local publish=false
+        local first=ch.root_swing and 1 or 2
+        local parent=ch.j[1][1][1]
+        if first==2 and not external[parent] then return false end
+        for i=first,#ch.j do
+            local id=ch.j[i][1][1]
+            local b=bones[id]
+            if not b or b[7] or inherited[id] then return false end
+            if reader[id] then publish=true end
+            if i==1 then
+                if not external[b[2]] then return false end
+            elseif b[2]~=parent then return false end
+            if b[5] then
+                for _,input in ipairs(s.def.rules[b[5]].inputs) do
+                    if not external[input[1]] or not external[input[2]] then return false end
                 end
-                parent=id
             end
+            parent=id
         end
-        return true
+        return true,publish
     end
     local nodes,count={},0
+    local readers=false
     for i,g in ipairs(groups) do
-        if independent(g) then
-            -- A bar with an offset reads orientation during projection. It
-            -- can still share guided targets, but needs full particle frames.
-            local stream=s.def.links and g.linkSchedule~='ordered' and not g.dynamicRotation
-            g.stream,views[i].stream=stream,stream
+        local positions=p.schedules and g.linkSchedule~='ordered' and not g.dynamicRotation
+        local stream=positions
+        for _,n in ipairs(g.indices) do
+            local ch=p.order[n]
+            local sampled,publish=independent(ch)
+            if sampled then
+                p.chains[n].stream,q.chains[n].stream=true,true
+                if publish then
+                    p.chains[n].publishDriven,q.chains[n].publishDriven=true,true
+                    readers=true
+                end
+            end
+            if not sampled or publish then stream=false end
+        end
+        -- Only the final frame publication has a component-wide dependency.
+        -- Target construction stays independent even beside a live parent.
+        g.stream,views[i].stream=stream,stream
+        if stream then
             for _,row in ipairs(views[i].links) do
                 if row.edges then row.a.stripOutput,row.b.stripOutput=true,true end
             end
-            for _,n in ipairs(g.indices) do
-                local states,view=p.chains[n],q.chains[n]
-                local ch=p.order[n]
-                states.stream,view.stream=true,true
-                if stream then
+        end
+        for _,n in ipairs(g.indices) do
+            local states,view=p.chains[n],q.chains[n]
+            local ch=p.order[n]
+            if states.stream then
+                if positions and not states.publishDriven and (stream or g.linkSchedule=='strips') then
                     states.fullPose=false
                     if g.linkSchedule then
                         view.fullPose=false
                         view.deferRotation=true
+                        -- A free strip publishes every particle at the end
+                        -- of its fit, including a collapsed-width swing.
+                        if g.linkSchedule=='strips' and not g.dynamic and not g.nested then
+                            states.finalOnly,view.finalOnly=true,true
+                        end
                     end
                 end
                 for j=ch.root_swing and 1 or 2,#states do
-                    nodes[states[j].node]=stream and 1 or 2
+                    nodes[states[j].node]=states.fullPose and 2 or 1
                     count=count+1
                 end
             end
@@ -4190,31 +5539,30 @@ function M.bindIndependent(s)
         end
     end
     if s.garment then
-        p.allStream=count==#s.def.localBones
+        p.allStream=not readers and count==#s.def.localBones
         q.allStream=p.allStream
+        local complete=true
+        for _,b in ipairs(s.def.localBones) do
+            if b[7] or not sim.overrides[b[1]] then complete=false;break end
+        end
+        s.garment.allDriven=complete
         s.garment.bindStreams(nodes,p.allStream)
     end
 end
 
 -- Multi-chain contacts need a complete projection on the visible sample.
 -- With independent sources the prediction can end at that sample, so a
--- second display solve would repeat both sweeps. Keep separate clocks for
--- edge witnesses, recovery, and branches that read a provisional pose.
+-- second display solve would repeat both sweeps. Guided chains with live
+-- endpoints keep their edge witnesses on this clock. Branches needing an
+-- interpolated parent or a recovery pass keep separate display history.
 function M.bindLive(obj)
     local p=obj.profiles[1]
-    if not p.dynamic or p.def.nested or p.def.tailRecovery or p.def.shareable then return end
+    if not p.dynamic or p.def.nested or p.tailRecovery or p.def.shareable then return end
     if obj.garment and not (obj.direct or p.allStream) then return end
-    local bridge=false
-    for _,bar in ipairs(p.activeDynamic) do
-        if spansChains(bar) then bridge=true;break end
-    end
-    if not bridge then return end
-    for i,ch in ipairs(p.order) do
-        if (ch.segment_count or 0)>0 or ch.attach then return end
-        if not obj.direct and p.def.links and not p.chains[i].stream then return end
-    end
-    for _,g in ipairs(p.schedules or {}) do
-        if g.linkSchedule=='ordered' then return end
+    -- Correct containment on one pose, including paired bodies and moving
+    -- planes. A segment can retain its own witness on this same clock.
+    for _,ch in ipairs(p.order) do
+        if ch.attach then return end
     end
     for _,g in ipairs(p.schedules or {}) do
         -- The last fit publishes rotations as well as particle positions.
@@ -4234,7 +5582,10 @@ local function solveScheduled(p,poses,over,reset,fixed,ordered)
     for _,g in ipairs(p.schedules) do
         -- Collider buffers swap on each tick and can be borrowed by the display clock.
         g.cols,g.oldCols,g.fat,g.generation=p.cols,p.oldCols,p.fat,p.generation
-        if g.linkSchedule=='ordered' then
+        g.frameRounds=p.frameRounds
+        if g.borrowed then
+            -- The component already has both the current output and history.
+        elseif g.linkSchedule=='ordered' then
             ordered(g,poses,over,reset)
         elseif g.linkSchedule=='strips' and not reset then
             local positions=g.stream and not g.display
@@ -4248,18 +5599,14 @@ local function solveScheduled(p,poses,over,reset,fixed,ordered)
                 for _,states in ipairs(g.chains) do states.dynamicDirty=nil end
             end
         end
+        if g.record then saveComponent(g,p.saveTick) end
     end
 end
 
 local function solveOrdered(p,poses,over,reset)
     local passes=dynamicPassLimit(p)
     for pass=1,passes do
-        local residual
-        if pass>2 and p.def.links then
-            residual=projectDynamic(p,over,false)
-        else
-            residual=projectGroups(p,poses,over,pass==1 and not reset and sweptImpact)
-        end
+        local residual=projectGroups(p,poses,over,pass==1 and not reset and sweptImpact)
         if residual<1e-6 then
             if pass>1 and p.deferred then finishOrdered(p,poses,over) end
             break
@@ -4294,7 +5641,8 @@ local function solveOrdered(p,poses,over,reset)
                 writeOverrides(ch,states,poses,over)
             end
         end
-        stripFrames(p,poses,over)
+        -- Only an intermediate projection needs provisional rotations.
+        if pass<passes then stripFrames(p,poses,over) end
     end
     stripFrames(p,poses,over)
     rememberDynamic(p,over)
@@ -4305,7 +5653,13 @@ local function fitGroups(p,poses,over,reset,fixed)
     elseif p.garmentOrder then
         -- Links and strip rotations reference the guided rest shape, just as
         -- segment fitting does. Author chain indices remain stable.
-        local targets=setmetatable({},{__index=p.streamTargets or poses})
+        local targets=p.mergedTargets
+        if not targets then
+            p.mergedMeta={}
+            targets=setmetatable({},p.mergedMeta)
+            p.mergedTargets=targets
+        end
+        p.mergedMeta.__index=p.streamTargets or poses
         for _,states in ipairs(p.chains) do
             if not states.stream then
                 for node,row in pairs(states.garmentFrames) do targets[node]=row end
@@ -4313,14 +5667,16 @@ local function fitGroups(p,poses,over,reset,fixed)
         end
         poses=targets
     end
-    if p.def.links then return solveScheduled(p,poses,over,reset,fixed,solveOrdered) end
+    if p.schedules or p.def.links then return solveScheduled(p,poses,over,reset,fixed,solveOrdered) end
     if p.dynamicOnly then
         p.dynamicCycle=(p.dynamicCycle or 0)+1
         for _,k in ipairs(p.dynamicPoints) do
             k.groupX,k.groupY,k.groupZ=k[1],k[2],k[3]
         end
-        for pass=1,dynamicPassLimit(p) do
+        local passes=dynamicPassLimit(p)
+        for pass=1,passes do
             p.groupPass=pass
+            p.terminalProjection=pass==passes
             local residual=projectGroups(p,poses,over,pass==1 and not reset and sweptImpact)
             local changed=false
             for n,ch in ipairs(p.order) do
@@ -4368,22 +5724,27 @@ end
 function M.prepareSwing(obj,ordinary)
     local p=obj.profiles[1]
     if p.dynamicRotation or p.dynamicOnly then return end
-    dynamicPassLimit(p)
-    if p.revisitBars then return end
+    for _,ch in ipairs(p.order) do
+        if (ch.segment_count or 0)>0 then return end
+    end
     local fast=ordinary.bindSwingContacts(p,obj.overrides)
     if not fast then return end
+    -- The swing predictor reads instantaneous point masks. Only a body
+    -- addressed by a swept bar needs a curved sweep and fat bounds here.
+    p.swingBodies={}
+    for _,bar in ipairs(p.activeDynamic) do
+        for _,index in ipairs(bar.bodies) do p.swingBodies[index]=true end
+    end
     fast.projectBars=function(pass)
         if pass==1 then
             for _,bar in ipairs(p.activeDynamic) do
                 bar.ownerA.length,bar.ownerB.length=bar.ownerA.len,bar.ownerB.len
             end
         end
-        local depth=projectDynamic(p,obj.overrides,pass==1 and sweptImpact)
-        fast.closeBars=depth>1e-5
-        return depth
+        return projectDynamic(p,obj.overrides,pass==1 and sweptImpact)
     end
-    obj.swing=function(inputs)
-        collider_points(p,inputs)
+    obj.swing=function(inputs,shared)
+        collider_points(p,inputs,nil,nil,shared)
         ordinary.swingStep(fast,inputs,obj.overrides,false)
         rememberDynamic(p,obj.overrides)
         return obj.overrides
@@ -4393,34 +5754,46 @@ end
 function M.step(obj,poses,reset,positionsOnly,historyOnly)
     if obj.direct then return directStep(obj,poses,reset,fitGroups) end
     local garment=obj.garment
-    if garment then garment.begin(poses) end
+    if garment and garment.directInputs then
+        garment.directInputs(obj.profiles[1],poses)
+        garment=nil
+    elseif garment then garment.begin(poses) end
     for _,p in ipairs(obj.profiles) do
         collider_points(p,garment and garment.colliderPose and garment.colliderPose(p) or poses)
         if garment and garment.streamInputs then garment.streamInputs(p,poses) end
+        if p.bucket or p.borrowable then
+            borrowComponents(p,p.streamTargets or poses,obj.overrides,reset)
+            if p.whole and p.whole.borrowed then
+                p.targets=nil
+                return positionsOnly and not reset and obj.snapshots or obj.overrides
+            end
+        end
         for ordinal=1,#p.order do
             local n=p.garmentOrder and p.garmentOrder[ordinal] or ordinal
             local ch,states=p.order[n],p.chains[n]
             local target,driver=poses,garment
-            if states.stream then
-                driver=nil
-                if garment then
-                    target=p.streamTargets
-                    states.garmentFrames=target
+            if not states.borrowed then
+                if states.stream then
+                    driver=nil
+                    if p.streamTargets then
+                        target=p.streamTargets
+                        states.garmentFrames=target
+                    end
+                elseif garment then target=garment.chain(states)
+                else target=branchPose(ch,states,poses,obj.overrides) end
+                integrate(ch,states,target,obj.overrides,reset,driver)
+                if states.stream and not p.pointProfile then resolveStripPoints(ch,states,p,reset)
+                else resolveEdges(ch,states,p,reset,false,not reset) end
+                -- Contact chains compute their orientation from the final displayed
+                -- edge. Only their positions are needed in the fixed-step samples.
+                if p.independentFrames and not reset then
+                    publishOffsetFrames(ch,states,poses,obj.overrides,2)
+                    states.dynamicWrite=true
+                elseif (reset or not states.finalOnly) and (not historyOnly or states.anchorOutput) then
+                    writeOverrides(ch,states,poses,obj.overrides,positionsOnly and not reset and states.contact)
                 end
-            elseif garment then target=garment.chain(states)
-            else target=branchPose(ch,states,poses,obj.overrides) end
-            integrate(ch,states,target,obj.overrides,reset,driver)
-            if states.stream then resolveStripPoints(ch,states,p,reset)
-            else resolveEdges(ch,states,p,reset,false,not reset) end
-            -- Contact chains compute their orientation from the final displayed
-            -- edge. Only their positions are needed in the fixed-step samples.
-            if p.independentFrames and not reset then
-                publishOffsetFrames(ch,states,poses,obj.overrides,2)
-                states.dynamicWrite=true
-            elseif not historyOnly or states.anchorOutput then
-                writeOverrides(ch,states,poses,obj.overrides,positionsOnly and not reset and states.contact)
+                if garment and (driver or states.publishDriven) then publishGarment(garment,ch,obj.overrides) end
             end
-            if driver then publishGarment(driver,ch,obj.overrides) end
         end
         if p.coupled then fitGroups(p,poses,obj.overrides,reset) end
     end
@@ -4431,7 +5804,10 @@ end
 function M.display(obj,poses,over,reset,sameSample,dt)
     if obj.direct then return directDisplay(obj,poses,over,reset,sameSample,dt) end
     local garment=obj.garment
-    if garment then garment.begin(poses,over) end
+    if garment and garment.directInputs then
+        garment.directInputs(obj.profiles[1],poses,sameSample and sameSample.profiles[1])
+        garment=nil
+    elseif garment then garment.begin(poses,over) end
     for pi,p in ipairs(obj.profiles) do
         if reset then p.tailClock=nil
         elseif p.tails then p.tailClock=(p.tailClock or 0)+(dt or 1/60) end
@@ -4439,6 +5815,13 @@ function M.display(obj,poses,over,reset,sameSample,dt)
         else collider_points(p,poses,sameSample and sameSample.profiles[pi]) end
         local synced=sameSample and sameSample.profiles[pi]
         if garment and garment.streamInputs then garment.streamInputs(p,poses,synced) end
+        if p.bucket or p.borrowable then
+            borrowComponents(p,p.streamTargets or poses,over,reset)
+            if p.whole and p.whole.borrowed then
+                p.targets=nil
+                return over
+            end
+        end
         if not reset and p.def.nested then
             -- Keep the attachment used by anchorWorld before older chains
             -- on this display clock adjust it for contact.
@@ -4464,16 +5847,16 @@ function M.display(obj,poses,over,reset,sameSample,dt)
                     end
                 end
             end
-            if states.contact then
+            if states.contact and not states.borrowed then
                 local target
-                if garment and states.stream then
+                if p.streamTargets and states.stream then
                     target=p.streamTargets
                     states.garmentFrames=target
                 elseif garment then
                     target=garment.chain(states)
                     for _,joint in ipairs(ch.j) do garment.joint(joint[1][1],true) end
                 else target=branchPose(ch,states,poses,over) end
-                local fixed=not garment and synced and synced.chains[n]
+                local fixed=(not garment or states.stream) and synced and not synced.chains[n].borrowed and synced.chains[n]
                 local tailBias=tailWeight(p,states,ch,target,dt,reset)
                 for i,j in ipairs(ch.j) do
                     local k=states[i]
@@ -4511,23 +5894,23 @@ function M.display(obj,poses,over,reset,sameSample,dt)
                 -- It seeds the next sweep directly, including joint rotations.
                 if not reset then
                     fitChain(ch,states,2)
-                    if states.stream then resolveStripPoints(ch,states,p,false)
+                    if states.stream and not p.pointProfile then resolveStripPoints(ch,states,p,false)
                     else resolveEdges(ch,states,p,false) end
                     if p.independentFrames then
                         publishOffsetFrames(ch,states,poses,over,2)
                         states.dynamicWrite=true
-                    else writeOverrides(ch,states,poses,over,states.deferRotation) end
+                    elseif not states.finalOnly then writeOverrides(ch,states,poses,over,states.deferRotation) end
                 end
             end
-            if garment and not states.stream then publishGarment(garment,ch,over) end
-        end
-        if p.dynamic and p.def.tailRecovery and not p.tailsChecked and not p.def.links then
-            p.tails=tailSetup(p,p.def.tailRecovery)
-            p.tailsChecked=true
+            if garment and (not states.stream or states.publishDriven) then publishGarment(garment,ch,over) end
         end
         if p.coupled and not reset then
-            fitGroups(p,poses,over,false,sameSample and sameSample.profiles[pi])
+            fitGroups(p,poses,over,false,synced)
             if p.tails then recoverTails(p,poses,over,dt or 1/60) end
+        elseif reset and p.borrowable then
+            -- Reset seeds the display history directly from the fixed pose.
+            -- There is no display projection to publish that first sample.
+            for _,group in ipairs(p.borrowable) do saveComponent(group) end
         end
         if p.dynamic and reset then rememberDynamic(p,over) end
     end
@@ -4561,7 +5944,7 @@ local function qengine(x,y,z,w)
     if n<1e-8 then return E.Quaternion.axis_angle(E.Vector3(1,0,0),0) end
     return E.Quaternion.axis_angle(E.Vector3(x/n,y/n,z/n),2*math.atan2(n,w))
 end
-local function angles(q)
+local function angles(q,out)
     local x,y,z,w=unpack(q)
     local r11=1-2*(y*y+z*z);local r21=2*(x*y+w*z);local r31=2*(x*z-w*y)
     local cy=math.sqrt(r11*r11+r21*r21)
@@ -4572,7 +5955,9 @@ local function angles(q)
         local aa,bb,cc=a+(a>0 and -pi or pi),(b>=0 and pi or -pi)-b,c+(c>0 and -pi or pi)
         if math.abs(aa)+math.abs(bb)+math.abs(cc)<math.abs(a)+math.abs(b)+math.abs(c) then a,b,c=aa,bb,cc end
     end
-    return {math.deg(a),math.deg(b),math.deg(c)}
+    out=out or {}
+    out[1],out[2],out[3]=math.deg(a),math.deg(b),math.deg(c)
+    return out
 end
 local function curve(points,x)
     local previous=points[1]
@@ -4615,17 +6000,24 @@ local function garmentCurve(points,x,kind,tangents)
         a[3]+eased*(b[3]-a[3])+left*m[2]+right*n[2],
         a[4]+eased*(b[4]-a[4])+left*m[3]+right*n[3]
 end
-local function readQ(u,n) return {E.Quaternion.to_elements(U.world_rotation(u,n))} end
 local function driverAngles(s,input)
     local driver=s.drivers[input]
     if driver.frame~=s.frame then
         local q=s.rotations
-        driver.angles=angles(qmul(inv(input[3]),qmul(inv(q[input[2]]),q[input[1]])))
+        local relative=driver.relative or {}
+        driver.relative=relative
+        local parent=q[input[2]]
+        local invParent=driver.invParent or {}
+        driver.invParent=invParent
+        invParent[1],invParent[2],invParent[3],invParent[4]=-parent[1],-parent[2],-parent[3],parent[4]
+        qmul(invParent,q[input[1]],relative)
+        driver.neutral=driver.neutral or inv(input[3])
+        driver.angles=angles(qmul(driver.neutral,relative,relative),driver.angles)
         driver.frame=s.frame
     end
     return driver.angles
 end
-local function mappedRotation(r,first,second,interpolate,firstAxis)
+local function mappedRotation(r,first,second,interpolate,firstAxis,out)
     local ax,ay,az=0,0,0
     for i=firstAxis or 1,#r.axes do
         local axis=r.axes[i]
@@ -4652,16 +6044,22 @@ local function mappedRotation(r,first,second,interpolate,firstAxis)
     local i,j,k,s=-sz*sy,cz*sy,sz*cy,cz*cy
     local x,y,z,w=s*sx+i*cx,j*cx+k*sx,-j*sx+k*cx,s*cx-i*sx
     local t=r.influence or 1
-    if t>=1 then return {x,y,z,w} end
-    local sign=w<0 and -1 or 1
-    local a=math.acos(math.min(1,math.abs(w)))
-    if a<1e-8 then return {0,0,0,1} end
-    local scale=sign*math.sin(t*a)/math.sin(a)
-    return {scale*x,scale*y,scale*z,math.cos(t*a)}
+    if t<1 then
+        local sign=w<0 and -1 or 1
+        local a=math.acos(math.min(1,math.abs(w)))
+        if a<1e-8 then x,y,z,w=0,0,0,1
+        else
+            local scale=sign*math.sin(t*a)/math.sin(a)
+            x,y,z,w=scale*x,scale*y,scale*z,math.cos(t*a)
+        end
+    end
+    out=out or {}
+    out[1],out[2],out[3],out[4]=x,y,z,w
+    return out
 end
 
 local function ruleRotation(s,r)
-    return mappedRotation(r,driverAngles(s,r.inputs[1]),r.inputs[2] and driverAngles(s,r.inputs[2]),s.interpolate)
+    return mappedRotation(r,driverAngles(s,r.inputs[1]),r.inputs[2] and driverAngles(s,r.inputs[2]),s.interpolate,nil,s.ruleScratch)
 end
 local function compose(out,parent,p,q)
     return transform(out,parent[1],parent[2],parent[3],parent[4],parent[5],parent[6],parent[7],
@@ -4722,7 +6120,41 @@ local function reserveSubsteps(s,live)
     s.samples,s.warmSlot=raw,nil
 end
 
-local function sample(s)
+-- Independent parts of the same actor sample their common animation through
+-- separate float matrices. Reconcile only roundoff in matching source samples
+-- before deriving targets. Never round a simulated particle or its history.
+local function sharedSources(s,scope)
+    local sources=s.sourceNames
+    if not sources then
+        sources={}
+        local names={}
+        for _,bone in ipairs(s.def.localBones) do names[bone[1]]=bone[6] end
+        -- Match the first authored pair by name, never by a part-local index.
+        -- Unrelated groups can have the same external source names.
+        local link=s.def.links[1]
+        local left=names[s.def.chains[link[1]].j[2][1][1]]
+        local right=names[s.def.chains[link[2]].j[2][1][1]]
+        if not left or not right then
+            s.sourceNames=sources
+            return
+        end
+        local prefix=#left.."/"..left..#right.."/"..right.."/"
+        for _,entry in ipairs(s.def.guards) do
+            if not names[entry[1]] then sources[entry[1]]=prefix..entry[2] end
+        end
+        s.sourceNames,s.rawSources=sources,{}
+    end
+    scope.animation=scope.animation or {}
+    return sources,scope.animation
+end
+-- At large world coordinates two single-precision transforms can differ
+-- by several micrometres. Bound the relative tolerance to 0.1 mm even
+-- near the map boundary. Quaternion components have a fixed unit scale.
+local function samePosition(a,b)
+    local delta=math.abs(a-b)
+    return delta<=1e-6 or (delta<=1e-4 and delta<=math.abs(a)*2^-22)
+end
+local function sample(s,scope)
     local poses
     local warm=s.warmSlot
     if warm then
@@ -4737,10 +6169,46 @@ local function sample(s)
     s.frame=s.frame+1
     local previous=s.previous
     local stationary=previous~=nil and not s.passive
+    local inputs=s.sampledInputs
+    local capture=inputs and inputs.capture
+    local names,animation
+    if scope and scope.components and s.def.links and s.def.links[1] and not s.def.dynamic then
+        names,animation=sharedSources(s,scope)
+    end
     for _,n in ipairs(s.sampleSources or s.def.sources) do
         local v=poses[n] or {}
-        v[1],v[2],v[3]=E.Vector3.to_elements(U.world_position(s.u,n))
-        v[4],v[5],v[6],v[7]=E.Quaternion.to_elements(U.world_rotation(s.u,n))
+        local input=inputs and inputs[n]
+        if input then
+            -- The first subprofile sampled the same external bone this
+            -- update. Keep private revisions and sweep history in each.
+            v[1],v[2],v[3]=input[1],input[2],input[3]
+            v[4],v[5],v[6],v[7]=input[4],input[5],input[6],input[7]
+        else
+            v[1],v[2],v[3]=E.Vector3.to_elements(U.world_position(s.u,n))
+            v[4],v[5],v[6],v[7]=E.Quaternion.to_elements(U.world_rotation(s.u,n))
+        end
+        local name=names and names[n]
+        if name then
+            -- Keep a separate raw sample for sibling views and the frame
+            -- donor. An idle pose buffer can be recycled by a fractional tick.
+            local raw=input
+            if not raw then
+                raw=s.rawSources[n] or {}
+                s.rawSources[n]=raw
+                raw[1],raw[2],raw[3]=v[1],v[2],v[3]
+                raw[4],raw[5],raw[6],raw[7]=v[4],v[5],v[6],v[7]
+                if capture then inputs[n]=raw end
+            end
+            local a=animation[name]
+            if not a then
+                animation[name]=raw
+            elseif samePosition(a[1],v[1]) and samePosition(a[2],v[2]) and samePosition(a[3],v[3])
+                and math.abs(a[4]-v[4])<=1e-6 and math.abs(a[5]-v[5])<=1e-6
+                and math.abs(a[6]-v[6])<=1e-6 and math.abs(a[7]-v[7])<=1e-6 then
+                v[1],v[2],v[3]=a[1],a[2],a[3]
+                v[4],v[5],v[6],v[7]=a[4],a[5],a[6],a[7]
+            end
+        end
         local old=previous and previous[n]
         if old and v[1]==old[1] and v[2]==old[2] and v[3]==old[3] and
             v[4]==old[4] and v[5]==old[5] and v[6]==old[6] and v[7]==old[7] then
@@ -4749,15 +6217,21 @@ local function sample(s)
             v.version=s.frame
             stationary=false
         end
-        if s.driverNodes[n] then s.rotations[n]={v[4],v[5],v[6],v[7]} end
+        -- On a stationary frame the scratch sample can be recycled by
+        -- substeps immediately. The previous raw sample stays pinned.
+        if capture and not input and not name then inputs[n]=stationary and old or v end
+        if s.driverNodes[n] then
+            local q=s.rotations[n] or {}
+            q[1],q[2],q[3],q[4]=v[4],v[5],v[6],v[7]
+            s.rotations[n]=q
+        end
         poses[n]=v
     end
     for _,node in ipairs(s.externalDrivers) do
-        local q=readQ(s.u,node)
-        local old=s.rotations[node]
-        if not old or q[1]~=old[1] or q[2]~=old[2] or q[3]~=old[3] or q[4]~=old[4] then
-            stationary=false
-        end
+        local x,y,z,w=E.Quaternion.to_elements(U.world_rotation(s.u,node))
+        local q=s.rotations[node] or {}
+        if x~=q[1] or y~=q[2] or z~=q[3] or w~=q[4] then stationary=false end
+        q[1],q[2],q[3],q[4]=x,y,z,w
         s.rotations[node]=q
     end
     if stationary then return previous end
@@ -4776,7 +6250,7 @@ local function sample(s)
                         q[1],q[2],q[3],q[4]=E.Quaternion.to_elements(U.local_rotation(s.u,b[1]))
                     end
                     if b[5] and not s.garment then
-                        q=qmul(q,ruleRotation(s,s.def.rules[b[5]]))
+                        q=qmul(q,ruleRotation(s,s.def.rules[b[5]]),s.localRot[b[1]])
                         s.localRot[b[1]]=q
                     end
                     local row=compose(poses[b[1]] or {},poses[b[2]],p,q)
@@ -4817,9 +6291,32 @@ local function interpolateInput(groups,a,b,t,out)
     end
     return out
 end
-local function writePose(s,poses,over,anchorParents)
+local function writePose(s,poses,over,anchorParents,group)
     local resolved=s.written
-    for _,b in ipairs(s.def.localBones) do
+    local bones,unit=s.def.localBones,s.u
+    local setPosition,setRotation,vector=U.set_local_position,U.set_local_rotation,E.Vector3
+    local indices=group and group.outputMap
+    local writes
+    if indices then
+        -- Only consume engine temporaries from a completed peer on this
+        -- display tick. Each part still receives its own full bone palette.
+        local replay=group.replay
+        if replay then
+            group.replay=nil
+            for index=1,#bones do
+                local id=bones[index][1]
+                local slot=indices[id]
+                setPosition(unit,id,replay[slot])
+                setRotation(unit,id,replay[-slot])
+            end
+            if not s.deferUpdate then W.update_unit(s.w,s.u) end
+            return
+        end
+        writes=group.writes or {}
+        group.writes=writes
+    end
+    for index=1,#bones do
+        local b=bones[index]
         local node,parent=b[1],b[2]
         local driven=over[node]
         if b[7] then
@@ -4835,17 +6332,23 @@ local function writePose(s,poses,over,anchorParents)
             local x,y,z=driven[1]-frame[1],driven[2]-frame[2],driven[3]-frame[3]
             local i,j,k,w=-frame[4],-frame[5],-frame[6],frame[7]
             local ax,ay,az=2*(j*z-k*y),2*(k*x-i*z),2*(i*y-j*x)
-            U.set_local_position(s.u,node,E.Vector3(x+w*ax+j*az-k*ay,y+w*ay+k*ax-i*az,z+w*az+i*ay-j*ax))
+            local position=vector(x+w*ax+j*az-k*ay,y+w*ay+k*ax-i*az,z+w*az+i*ay-j*ax)
+            setPosition(unit,node,position)
             local qx,qy,qz,qw=driven[4],driven[5],driven[6],driven[7]
-            U.set_local_rotation(s.u,node,qengine(w*qx+i*qw+j*qz-k*qy,w*qy-i*qz+j*qw+k*qx,
-                w*qz+i*qy-j*qx+k*qw,w*qw-i*qx-j*qy-k*qz))
+            local rotation=qengine(w*qx+i*qw+j*qz-k*qy,w*qy-i*qz+j*qw+k*qx,
+                w*qz+i*qy-j*qx+k*qw,w*qw-i*qx-j*qy-k*qz)
+            setRotation(unit,node,rotation)
+            if writes then
+                local slot=indices[node]
+                writes[slot],writes[-slot]=position,rotation
+            end
             resolved[node]=driven
         else
             -- Animation-only descendants inherit their simulated parent's
             -- final transform, including helpers between two simulated bones.
             local pos,q=b[3],s.localRot[node] or b[4]
-            U.set_local_position(s.u,node,E.Vector3(pos[1],pos[2],pos[3]))
-            U.set_local_rotation(s.u,node,qengine(q[1],q[2],q[3],q[4]))
+            setPosition(unit,node,vector(pos[1],pos[2],pos[3]))
+            setRotation(unit,node,qengine(q[1],q[2],q[3],q[4]))
             if resolved[parent] then
                 local world=s.inherited[node] or {}
                 s.inherited[node]=world
@@ -4854,6 +6357,7 @@ local function writePose(s,poses,over,anchorParents)
         end
     end
     if not s.deferUpdate then W.update_unit(s.w,s.u) end
+    if writes then group.published=group.history end
 end
 -- Hold display samples in the chain root frame. The character can translate
 -- or turn between solver ticks while the two shape samples stay comparable.
@@ -4885,10 +6389,10 @@ local function displayAnchor(nodes,pose,over)
     end
     return anchor
 end
-local function anchorLocal(s,pose,over,out)
+local function anchorLocal(s,pose,over,out,anchors)
     out=out or {}
     local exact=s.positionSamples and not s.sampleSources
-    for _,nodes in ipairs(s.anchors) do
+    for _,nodes in ipairs(anchors or (out==over and s.reverseAnchors) or s.anchors) do
         local a=displayAnchor(nodes,pose,over)
         local px,py,pz=a[1],a[2],a[3]
         local xx,xy,xz,yx,yy,yz,zx,zy,zz=anchorMatrix(a)
@@ -4958,6 +6462,13 @@ local function anchorWorld(s,pose,prior,current,phase)
     return out
 end
 local function newPoseState(w,u,id,def,step,route)
+    -- An attachment may require a separate interpolation frame but its
+    -- animated root need only be checked once for a teleport.
+    local roots,seen={},{}
+    for _,chain in ipairs(def.chains) do
+        local id=chain.j[1][1][1]
+        if not seen[id] then roots[#roots+1]=id;seen[id]=true end
+    end
     -- Multiple pose rules can read the same joint pair and neutral rotation.
     -- Share only exactly equal drivers within this unit. Guided garments use
     -- their own fixed-step inputs; all independent rules use ordinary sampling.
@@ -4986,9 +6497,29 @@ local function newPoseState(w,u,id,def,step,route)
     for node in pairs(outside) do externalDrivers[#externalDrivers+1]=node end
     return {u=u,w=w,id=id,def=def,step=step,interpolate=route=="curve" and garmentCurve or curve,
         passive=passive,poseGroups=poseGroups(def),
-        anchors=anchorGroups(def.chains),localRot={},written={},inherited={},shown={},blendScratch={},
+        anchors=anchorGroups(def.chains),roots=roots,localRot={},written={},inherited={},shown={},blendScratch={},
         samples={{},{},{},{},{}},warmSlot=#def.chains>0 and 1 or nil,
-        drivers=drivers,driverNodes=driverNodes,externalDrivers=externalDrivers,rotations={},frame=0}
+        ruleScratch={},drivers=drivers,driverNodes=driverNodes,externalDrivers=externalDrivers,rotations={},frame=0}
+end
+
+local function stepViews(s,dt,scope)
+    -- A reader can be separated from another reader by any number of
+    -- views. Seed only this frame's external inputs, never a previous
+    -- view's entire pose (its stream may have stopped sampling a node).
+    local inputs=s.viewInputs
+    inputs.capture=true
+    local supplied=s.sampledInputs
+    for _,id in ipairs(s.def.sources) do inputs[id]=supplied and supplied[id] end
+    if s.frameBodies then
+        for i=1,#s.def.cols do s.frameBodies[i]=nil end
+    end
+    for _,child in ipairs(s.views) do
+        child.sampledInputs,child.sampledCols=inputs,s.sampledCols
+        child.step(child,dt,scope)
+    end
+    -- A subsequent contact clock may also read this table. It must
+    -- never append sources outside this batch's invalidation list.
+    inputs.capture=nil
 end
 
 -- V2 only. Rules read world rotations from this solver tick. Physical targets
@@ -5005,7 +6536,7 @@ local function garmentProgram(s)
             local key=string.format("%d/%d/%.17g/%.17g/%.17g/%.17g",input[1],input[2],unpack(input[3]))
             local pair=pairsByKey[key]
             if not pair then
-                pair={src=input[1],ref=input[2],neutralInv=inv(input[3]),a={},b={},rotation={}}
+                pair={src=input[1],ref=input[2],neutralInv=inv(input[3]),a={},b={},rotation={},revision=0}
                 pairsByKey[key]=pair
             end
             cache[i]=pair
@@ -5028,12 +6559,13 @@ local function garmentProgram(s)
         if not sameRotation(a,src) or not sameRotation(b,ref) then
             a[1],a[2],a[3],a[4]=src[4],src[5],src[6],src[7]
             b[1],b[2],b[3],b[4]=ref[4],ref[5],ref[6],ref[7]
-            -- Only the angle tuple is an identity key for dependent
-            -- rules. The intermediate quaternions never escape this call.
+            -- A pair owns one angle buffer. Consumers track its revision,
+            -- since several rules can read it between two input changes.
             local q=pair.rotation
             q[1],q[2],q[3],q[4]=-b[1],-b[2],-b[3],b[4]
             qmul(q,a,q)
-            pair.value=angles(qmul(pair.neutralInv,q,q))
+            pair.value=angles(qmul(pair.neutralInv,q,q),pair.value)
+            pair.revision=pair.revision+1
         end
         return pair.value
     end
@@ -5049,10 +6581,10 @@ local function garmentProgram(s)
             assert(not visiting[node],"cyclic garment driver")
             visiting[node]=true
             local first,second=relative(cache[1]),cache[2] and relative(cache[2])
-            -- relative returns a new immutable angle tuple whenever its inputs change.
-            if first~=cache.first or second~=cache.second then
-                cache.rotation=mappedRotation(cache.rule,first,second,garmentCurve,cache.firstAxis)
-                cache.first,cache.second=first,second
+            local a,b=cache[1].revision,cache[2] and cache[2].revision
+            if a~=cache.first or b~=cache.second then
+                cache.rotation=mappedRotation(cache.rule,first,second,garmentCurve,cache.firstAxis,cache.rotation)
+                cache.first,cache.second=a,b
                 if not bone[7] then qmul(q,cache.rotation,cache.localRotation) end
             end
             -- An inherited live bone can change even with the same driver.
@@ -5094,21 +6626,7 @@ local function garmentProgram(s)
         return row
     end
     local api={}
-    local direct,compact,required=Solver.canSampleStrips(s.def)
-    if direct then
-        api.compact=compact
-        -- The display callback can share this result only on an identical
-        -- fixed sample. Substep buffers are recycled, never cache by address.
-        -- Keep the resource and guard tables intact. Only the roots,
-        -- active collider endpoints and rule inputs need live samples.
-        local sources={}
-        s.sampleSources,s.poseGroups=sources,{}
-        for _,node in ipairs(s.def.sources) do
-            if required[node] then
-                sources[#sources+1]=node
-                s.poseGroups[#sources]={node,bones={}}
-            end
-        end
+    if s.def.links or s.def.dynamic then
         local function zeroAxis(axis)
             for _,key in ipairs(axis[4]) do
                 if key[2]~=0 or key[3]~=0 or key[4]~=0 then return false end
@@ -5124,14 +6642,151 @@ local function garmentProgram(s)
             while first<=#axes and zeroAxis(axes[first]) do first=first+1 end
             cache.firstAxis=first
         end
-        function api.targets(inputs)
-            raw=inputs
-            for _,n in ipairs(sources) do output[n]=inputs[n] end
-            for _,b in ipairs(s.def.localBones) do
-                local n=b[1]
-                output[n]=posed(n,output[b[2]],true,output[n])
+    end
+    -- Independent animated targets are read-only, even when the chains that
+    -- consume them have different constraints or histories. Compare rest and
+    -- driver data once per pairing, then only the actual inputs of this tick.
+    local function equalProgramData(a,b)
+        if a==b then return a~=0 or 1/a==1/b end
+        if type(a)~="table" or type(b)~="table" then return false end
+        for k,v in pairs(a) do
+            if not equalProgramData(v,b[k]) then return false end
+        end
+        for k in pairs(b) do if a[k]==nil then return false end end
+        return true
+    end
+    local function targetBranches(order)
+        local list,owner,slot={},{},{}
+        for _,bone in ipairs(order) do
+            local id,parent=bone[1],bone[2]
+            local branch=owner[parent]
+            if not branch then
+                -- Component keys begin with a numeric length. Use a separate
+                -- prefix for guide rows on the same actor and sample clock.
+                branch={key="guide/"..bone[6],sources={parent},program={},rows={}}
+                list[#list+1]=branch
             end
-            return output
+            owner[id]=branch
+            branch[#branch+1]=bone
+            slot[id]=#branch
+            local op={bone[3],bone[4],parent=slot[parent]}
+            local cache=rules[id]
+            if cache then
+                local rule=cache.rule
+                op.axes,op.mode,op.influence=rule.axes,rule.mode,rule.influence
+                for _,input in ipairs(rule.inputs) do
+                    op[#op+1]=input[3]
+                    local sources=branch.sources
+                    sources[#sources+1]=input[1]
+                    sources[#sources+1]=input[2]
+                end
+            end
+            branch.program[#branch]=op
+        end
+        return list
+    end
+    local function matches(branch,peer,inputs,other)
+        if branch.peer~=peer.program then
+            branch.peer=peer.program
+            branch.equivalent=equalProgramData(branch.program,peer.program)
+        end
+        if not branch.equivalent then return false end
+        for i=1,#branch.sources do
+            local a,b=inputs[branch.sources[i]],other[peer.sources[i]]
+            if a[1]~=b[1] or a[2]~=b[2] or a[3]~=b[3] or a[4]~=b[4] or
+               a[5]~=b[5] or a[6]~=b[6] or a[7]~=b[7] then return false end
+            -- atan2 can distinguish equal rotations with opposite signed zeros.
+            for j=1,7 do
+                if a[j]==0 and 1/a[j]~=1/b[j] then return false end
+            end
+        end
+        return true
+    end
+    -- A complete independent copy can check its source rows directly.
+    -- Only skip expansion if every named output follows the same program.
+    function api.sameTargets(p,inputs,base,other)
+        local list,peers=p.targetBranches,base.targetBranches
+        if not list or not peers or #list~=#peers then return false end
+        for i=1,#list do
+            local branch,peer=list[i],peers[i]
+            if branch.namedPeer~=peer.program then
+                if #branch~=#peer then return false end
+                for j=1,#branch do
+                    if branch[j][6]~=peer[j][6] then return false end
+                end
+                branch.namedPeer=peer.program
+            end
+            if not matches(branch,peer,inputs,other) then return false end
+        end
+        return true
+    end
+    local function guide(p,inputs,order,targets)
+        raw=inputs
+        -- Intermediate catch-up samples are overwritten before the next
+        -- part starts. Only offer the final sample on each actor clock.
+        local bucket=not p.saveTick and p.bucket
+        local branches=p.targetBranches
+        if not bucket and not branches then
+            for i=1,#order do
+                local b=order[i]
+                targets[b[1]]=posed(b[1],targets[b[2]],true,targets[b[1]])
+            end
+            return
+        end
+        if not branches then
+            branches=targetBranches(order)
+            p.targetBranches=branches
+        end
+        for i=1,#branches do
+            local branch=branches[i]
+            local peer=bucket and bucket[branch.key]
+            if peer and matches(branch,peer,inputs,peer.inputs) then
+                for j=1,#branch do targets[branch[j][1]]=peer.rows[j] end
+            else
+                -- Borrowed rows are read-only. Always compose fresh samples
+                -- into the current branch's private buffers.
+                local rows=branch.rows
+                for j=1,#branch do
+                    local b=branch[j]
+                    local id=b[1]
+                    local row=rows[j] or {}
+                    if rules[id] then
+                        posed(id,targets[b[2]],true,row)
+                    else
+                        compose(row,targets[b[2]],b[3],b[4])
+                    end
+                    rows[j],targets[id]=row,row
+                end
+                if bucket and not peer then
+                    branch.inputs=inputs
+                    bucket[branch.key]=branch
+                end
+            end
+        end
+    end
+    -- This branch fuses target construction and strip relaxation. The
+    -- independent sampler below also covers authored gains and mixed links.
+    local direct,compact,required=Solver.canSampleStrips(s.def)
+    if direct then
+        api.compact=compact
+        -- The display callback can share this result only on an identical
+        -- fixed sample. Substep buffers are recycled, never cache by address.
+        -- Keep the resource and guard tables intact. Only the roots,
+        -- active collider endpoints and rule inputs need live samples.
+        local sources={}
+        s.sampleSources,s.poseGroups=sources,{}
+        for _,node in ipairs(s.def.sources) do
+            if required[node] then
+                sources[#sources+1]=node
+                s.poseGroups[#sources]={node,bones={}}
+            end
+        end
+        function api.targets(inputs,p)
+            local targets=p.reference or {}
+            p.reference=targets
+            for _,n in ipairs(sources) do targets[n]=inputs[n] end
+            guide(p,inputs,s.def.localBones,targets)
+            return targets
         end
         return api
     end
@@ -5151,20 +6806,55 @@ local function garmentProgram(s)
             if not roots[id] then omit[id]=true end
         end
         s.poseGroups=selectPoseGroups(s.poseGroups,omit)
+        if all or api.allDriven then
+            -- Sources used solely by unreferenced body shapes need no
+            -- transform on this clock. Preserve every authored rule input.
+            local required={}
+            for _,ch in ipairs(s.def.chains) do required[ch.j[1][1][1]]=true end
+            for _,b in ipairs(s.def.localBones) do required[b[2]]=true end
+            for _,rule in ipairs(s.def.rules) do
+                for _,pair in ipairs(rule.inputs) do required[pair[1]],required[pair[2]]=true,true end
+            end
+            local profile=s.sim.profiles[1]
+            for _,index in ipairs(profile.colliders) do
+                local c=s.def.cols[index]
+                required[c[1]],required[c[2]]=true,true
+            end
+            for _,bar in ipairs(profile.dynamic or {}) do
+                if bar.facing then required[bar.facing[1]]=true end
+            end
+            local sources,groups={},{}
+            for _,id in ipairs(s.def.sources) do
+                if required[id] then
+                    sources[#sources+1]=id
+                end
+            end
+            for _,group in ipairs(s.poseGroups) do
+                -- Swung roots still need their raw transform for the jump
+                -- guard, anchor interpolation and fractional fixed ticks.
+                if #group.bones>0 or required[group[1]] then groups[#groups+1]=group end
+            end
+            s.sampleSources,s.poseGroups=sources,groups
+        end
         api.allStream=all
-        function api.streamInputs(p,inputs,fixed)
+        -- Sampling is independent of the gain law. A complete stream needs
+        -- no staged hierarchy, even with a swung root, a plane or a long mask.
+        local sources=s.sampleSources or s.def.sources
+        local function sampleTargets(p,inputs,fixed)
             if fixed then
                 p.streamTargets=fixed.streamTargets
                 return
             end
             local targets=p.reference or {}
             p.reference,p.streamTargets=targets,targets
-            for _,id in ipairs(s.def.sources) do targets[id]=inputs[id] end
-            for _,b in ipairs(order) do
-                local id=b[1]
-                targets[id]=posed(id,targets[b[2]],true,targets[id])
+            for i=1,#sources do
+                local id=sources[i]
+                targets[id]=inputs[id]
             end
+            guide(p,inputs,order,targets)
         end
+        if all then api.directInputs=sampleTargets
+        else api.streamInputs=sampleTargets end
     end
     -- The sweep retains its previous endpoint frames. Copy only the authored
     -- collider mounts; immutable sampled animation remains shared.
@@ -5185,15 +6875,14 @@ local function garmentProgram(s)
                 local c=s.def.cols[id];keep(c[1]);keep(c[2])
             end
             for _,bar in ipairs(p.dynamic or {}) do if bar.facing then keep(bar.facing[1]) end end
-            if p.display then
-                for _,id in ipairs(s.def.tailRecovery or {}) do
-                    local ch=s.def.chains[id];if ch then keep(ch.j[1][1][1]) end
-                end
+            if p.tails then
+                for _,site in ipairs(p.tails.sites) do keep(site.ch.j[1][1][1]) end
             end
             p.garmentMounts=list
         end
         function api.colliderPose(p)
-            -- Keep a distinct sweep endpoint even when every row comes from raw.
+            if #p.garmentMounts==0 then return raw end
+            -- Local mounts change when the garment publishes a solved transform.
             local view=setmetatable({},{__index=raw})
             for _,node in ipairs(p.garmentMounts) do view[node]={unpack(observed(node),1,7)} end
             return view
@@ -5201,6 +6890,7 @@ local function garmentProgram(s)
     end
     function api.begin(inputs,shown)
         raw,pending=inputs,nil
+        if api.allStream then return end
         for node in pairs(solved) do solved[node]=nil end
         if shown then
             for node,row in pairs(shown) do if row[4] then solved[node]=row end end
@@ -5234,15 +6924,19 @@ local function garmentProgram(s)
 end
 
 local function writeDisplay(s,pose,over)
-    if s.garment and not (s.garment.targets or s.garment.allStream) then pose=s.garment.finish(pose,over) end
-    writePose(s,pose,over)
+    if s.garment and not (s.garment.targets or s.garment.allDriven) then pose=s.garment.finish(pose,over) end
+    -- A pose-only view has no simulation or display clock.
+    local group=s.display and s.display.profiles[1].whole
+    writePose(s,pose,over,nil,group)
 end
--- Use equal substeps ending at the live animation sample. A small timing
--- variation around one tick must not cause a second set of projections.
--- Keep the last input alive for the next sweep even on fractional steps.
+-- Live groups must reach the current sample every frame. Carry only the
+-- fraction of a *step count*, never simulation time: the substep ratios
+-- below already cover the entire interval, including a fractional tick.
 local function stepLive(s,pose,dt,fixed)
     local ticks=dt/fixed
-    local steps=math.max(1,math.ceil(ticks-.125))
+    local budget=s.liveRemainder+ticks
+    local steps=math.max(1,math.floor(budget+1e-7))
+    s.liveRemainder=math.max(0,budget-steps)
     local ratio=math.max(.001,ticks/steps)
     if math.abs(ratio-1)<1e-7 then ratio=nil end
     if ratio~=s.sim.ratio then
@@ -5257,15 +6951,16 @@ local function stepLive(s,pose,dt,fixed)
             local scratch=s.lastFixed==s.subA and s.subB or s.subA
             input=interpolateInput(s.poseGroups,s.previous,pose,i/steps,scratch)
         end
-        if s.sim.swing then solved=s.sim.swing(input)
+        if s.sim.swing then solved=s.sim.swing(input,i==steps and s.sampledCols)
         else solved=Solver.step(s.sim,input,false,false) end
         s.lastFixed=input
     end
     s.previous=pose
     writeDisplay(s,pose,solved)
 end
-local function step(s,dt)
-    local pose=sample(s)
+local function step(s,dt,scope)
+    local pose=sample(s,scope)
+    s.frameSample=pose
     if #s.def.chains==0 then
         if s.garment then s.previous=pose end
         writeDisplay(s,pose,{})
@@ -5274,10 +6969,16 @@ local function step(s,dt)
     local prev=s.previous
     local fixed=s.def.fixed_dt or 1/60;local reset=not prev or dt>fixed*8+1e-7
     if not reset then
-        for _,c in ipairs(s.def.chains) do
-            local j=c.j[1][1][1];local a,b=prev[j],pose[j]
+        for i=1,#s.roots do
+            local j=s.roots[i];local a,b=prev[j],pose[j]
             if (a[1]-b[1])^2+(a[2]-b[2])^2+(a[3]-b[3])^2>9 then reset=true;break end
         end
+    end
+    local aligned=not reset and scope and scope.components and s.def.links
+        and dt==fixed and s.acc==0 and s.lastFixed==prev and s.garment and s.garment.allStream
+    if aligned and Solver.followView(s,pose,scope) then
+        writeDisplay(s,pose,s.shown)
+        return
     end
     if s.sim and s.sim.live and not reset then
         return stepLive(s,pose,dt,fixed)
@@ -5290,12 +6991,21 @@ local function step(s,dt)
             s.display=Solver.new({s.def},true,s.clockGuard,s.garment)
             Solver.bindIndependent(s)
             Solver.bindLive(s.sim)
+            if s.frameBodies or s.def.sharedCols then
+                s.sim.profiles[1].sampleState=s
+                s.display.profiles[1].sampleState=s
+            end
             if s.garment and s.garment.bindMounts then
                 s.garment.bindMounts(s.sim.profiles[1]);s.garment.bindMounts(s.display.profiles[1])
             end
             s.positionSamples=s.sim.direct or s.sim.profiles[1].independentFrames
         end
-        s.acc=0;s.nearTick=math.abs(dt-fixed)<=fixed*.125
+        s.acc,s.liveRemainder=0,0
+        s.nearTick=math.abs(dt-fixed)<=fixed*.125
+        s.sim.profiles[1].frameRounds=2
+        s.display.profiles[1].frameRounds=2
+        Solver.componentTick(s.sim,scope,0)
+        Solver.componentTick(s.display,scope,9)
         local solved=Solver.step(s.sim,pose,true)
         if s.sim.live and s.ordinary and not s.garment then
             Solver.prepareSwing(s.sim,s.ordinary)
@@ -5316,6 +7026,9 @@ local function step(s,dt)
         if borrow then steps=1 end
         s.nearTick=nearTick
         s.acc=time-steps*fixed
+        -- Reserve the final projection for the actual displayed sample.
+        -- Complete earlier catch-up ticks before advancing their history.
+        s.display.profiles[1].frameRounds=steps>0 and 1 or 2
         for j=1,steps do
             local fraction=(fixed*j-carry)/dt
             if not borrow then fraction=math.min(1,fraction) end
@@ -5327,6 +7040,8 @@ local function step(s,dt)
             end
             -- Earlier substeps publish only transforms consumed by another chain.
             -- Their contact and velocity history still advances on every tick.
+            s.sim.profiles[1].frameRounds=j==steps and 1 or 2
+            Solver.componentTick(s.sim,scope,j,j<steps or input~=pose)
             local solved=Solver.step(s.sim,input,false,true,j<steps-1)
             -- A borrowed tick is in the renderer's future. Retain the pair
             -- that would have been visible before it, in the same root frame.
@@ -5340,19 +7055,52 @@ local function step(s,dt)
     local prior,current,phase=s.prior,s.current,s.acc/fixed
     if phase < -1e-7 and prior then prior,current,phase=s.older,prior,phase+1 end
     local shown=anchorWorld(s,pose,prior,current,phase)
+    Solver.componentTick(s.display,scope,10)
     writeDisplay(s,pose,Solver.display(s.display,pose,shown,reset,s.lastFixed==pose and s.sim,dt))
+    if aligned then
+        local fixedGroup=s.sim.profiles[1].whole
+        local output=s.display.profiles[1].whole
+        if fixedGroup and output and output.outputMap and not output.borrowed and not fixedGroup.borrowed then
+            scope.completed=scope.completed or {}
+            scope.completed[output.signature]=s
+        end
+    end
 end
-return function(w,u,id,def,route,ordinary)
-    -- Both clocks and all attached chains in a unit share the same decision.
-    local clockGuard,legNodes={},{}
+return function(w,u,id,def,route,ordinary,selectRoute)
+    local legNodes={}
     for _,name in ipairs({"l_thigh","r_thigh","l_knee","r_knee","l_foot","r_foot"}) do
         if U.has_node(u,name) then legNodes[U.node(u,name)]=true end
     end
-    for i,col in ipairs(def.cols) do
-        clockGuard[i]=legNodes[col[1]] or legNodes[col[2]]
+    local function bindView(part)
+        -- The direct sampler proves its own independence from local
+        -- drivers. Only inspect native ancestry for the remaining views.
+        local mode=route
+        -- Free siblings retain the parent garment's tip rotation and
+        -- display interpolation. Native V1 tips have a different rest pose.
+        if selectRoute and (part.links or part.dynamic) and not Solver.canSampleStrips(part) then
+            if part~=def then
+                for _,entry in ipairs(part.dynamic or {}) do
+                    if ordinary.sweptBar(entry,part.cols[entry[1]]) then part.contactSolver=true end
+                end
+            end
+            mode=selectRoute(u,part)
+        end
+        local state=newPoseState(w,u,id,part,step,mode)
+        -- A leg hit locks borrowing only for this view's two clocks.
+        state.clockGuard,state.ordinary={},ordinary
+        for i,col in ipairs(part.cols) do
+            state.clockGuard[i]=legNodes[col[1]] or legNodes[col[2]]
+        end
+        if mode=="garment" then state.garment=garmentProgram(state) end
+        return state
     end
-    local state=newPoseState(w,u,id,def,step,route)
-    state.clockGuard,state.ordinary=clockGuard,ordinary
-    if route=="garment" then state.garment=garmentProgram(state) end
-    return state
+    local views=Solver.contactViews(def,selectRoute and u)
+    if not views then return bindView(def) end
+    local states,bodies={},{}
+    for i,part in ipairs(views) do
+        states[i]=bindView(part)
+        states[i].frameBodies=bodies
+        states[i].deferUpdate=i<#views
+    end
+    return {w=w,u=u,id=id,def=def,step=stepViews,views=states,viewInputs={},frameBodies=bodies}
 end
