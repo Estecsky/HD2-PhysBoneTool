@@ -1,20 +1,27 @@
 -- Blender implements the pose API; the game patch performs every physics step.
 local profile = dofile("profile.lua")
-local actor, world, names = {}, {}, {}
+local world, names, units, bones = {}, {}, {}, {}
 local sources, animated, positions, rotations = {}, {}, {}, {}
 local updates = 0
-local unit = profile.unit
-local def = profile.definition
-local path = "mods/lc/ias_patch_physics/profiles/v1/" .. unit
-package.preload[path] = function() return profile end
+for _,part in ipairs(profile.parts) do
+    local path = "mods/lc/ias_patch_physics/profiles/v1/" .. part.unit
+    local actor = {id=part.unit}
+    units[actor] = {world=world,id=part.unit}
+    package.preload[path] = function() return part end
+    local def = part.definition
+    assert(#profile.parents==def.count,"virtual unit hierarchy size mismatch")
+    for _,b in ipairs(def.guards) do names[b[2]]=b[1] end
+    for _,b in ipairs(def.localBones) do
+        names[b[6]]=b[1]
+        bones[#bones+1]=b
+    end
+end
 package.preload["mods/lc/ias_patch_physics/contact_runtime"] = function()
     return dofile("contact_runtime.lua")
 end
 package.preload["mods/lc/ias_appearance/registry"] = function()
-    return {physicsUnits={[actor]={world=world,id=unit}},lifeScan={members={1}},legacyTargets={}}
+    return {physicsUnits=units,lifeScan={members={1}},legacyTargets={}}
 end
-for _,b in ipairs(def.guards) do names[b[2]]=b[1] end
-for _,b in ipairs(def.localBones) do names[b[6]]=b[1] end
 local vector = setmetatable({to_elements=unpack}, {__call=function(_,x,y,z) return {x,y,z} end})
 local quat = {to_elements=unpack}
 function quat.axis_angle(axis, a)
@@ -23,11 +30,11 @@ function quat.axis_angle(axis, a)
 end
 local function rotation(t) return {t[4],t[5],t[6],t[7]} end
 stingray={
-    Application={can_get=function(kind,id) return kind=="lua" and id==path end, worlds=function() return {world} end},
+    Application={can_get=function(kind,id) return kind=="lua" and package.preload[id]~=nil end, worlds=function() return {world} end},
     World={update_unit=function() updates=updates+1 end},
-    Unit={alive=function() return true end,name_hash=function() return unit end,
+    Unit={alive=function() return true end,name_hash=function(actor) return actor.id end,
           has_node=function(_,n) return names[n]~=nil end,node=function(_,n) return names[n] end,
-          num_scene_graph_items=function() return def.count end,
+          num_scene_graph_items=function() return #profile.parents end,
           scene_graph_parent=function(_,i) return profile.parents[i] end,
           world_position=function(_,i) return sources[i] end,world_rotation=function(_,i) return rotation(sources[i]) end,
           local_position=function(_,i) return animated[i] end,local_rotation=function(_,i) return rotation(animated[i]) end,
@@ -42,8 +49,7 @@ print=function(message)
     io.stderr:write(message,"\n")
 end
 local physics=dofile("solver.lua")
-assert(physics.version=="0.3.7.20","unexpected IAS physics version")
-assert(#profile.parents==def.count,"virtual unit hierarchy size mismatch")
+assert(physics.version=="0.3.7.22","unexpected IAS physics version")
 -- Blender owns the preview UI. Keep the game's module lifecycle and supply
 -- the two panel hooks used by the base package.
 package.preload["mods/lc/ias_appearance/panel"] = function()
@@ -61,16 +67,16 @@ for line in io.lines() do
     local function nextnum() return assert(tonumber(iter())) end
     local dt=nextnum()
     for _,i in ipairs(profile.worldNodes) do sources[i]=read_pose(nextnum) end
-    for _,b in ipairs(def.localBones) do
+    for _,b in ipairs(bones) do
         if b[7] then animated[b[1]]=read_pose(nextnum) end
     end
     positions,rotations={},{}
     local before=updates
     physics.on_update(context,dt)
     assert(not solver_error,solver_error)
-    assert(before+1==updates,"physics did not write the actor pose")
+    assert(before+#profile.parts==updates,"physics did not write every part pose")
     local out={}
-    for _,b in ipairs(def.localBones) do
+    for _,b in ipairs(bones) do
         local p,q=positions[b[1]],rotations[b[1]]
         if not b[7] then
             assert(p and q,"missing solved bone transform: "..b[6])

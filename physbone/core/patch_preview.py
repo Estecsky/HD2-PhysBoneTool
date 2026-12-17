@@ -118,11 +118,18 @@ class PatchPreview:
         # virtual unit's unnamed root (slot 0, hash 0) is precisely that frame.
         if any(not ref for rule in (rules or {}).values() for _, ref, _ in rule['inputs']):
             rows.insert(0, ('', 0, 288))
+        self.bin = Path(__file__).resolve().parents[2] / "bin"
+
+        # The runtime partitions the complete profile by link and contact
+        # dependencies. Keep one unit so cross-chain masks and pose inputs
+        # still refer to the original nodes, including before export.
         self.definition = compile_profile(rows, unit, wire, rules, source_rows=source_rows,
                                           dynamic_facing=document.get("dynamic_facing"))
+        unit_id = wire["unit_id"] if wire else "0000000000000001"
+        self.parts = [(unit_id, self.definition)]
         # V1 rules can read engine world rotations outside the sampled physics
         # sources. Pass their animated frames without changing the game profile.
-        self.world_nodes = set(self.definition['sources'])
+        self.world_nodes = set(self.definition["sources"])
         if self.definition.get('poseVersion') != 2:
             for rule in self.definition['rules']:
                 for source, reference, _ in rule['inputs']:
@@ -137,7 +144,6 @@ class PatchPreview:
         self.animated_nodes = sorted(({node - 1 for node in self.world_nodes}
                                       | {node for pair in self.animated_locals for node in pair}) - {0})
         self.reply_size = 1 + 8 * len(solved)
-        self.bin = Path(__file__).resolve().parents[2] / "bin"
         directory = cache_root or os.environ.get("HD2PB_PREVIEW_CACHE")
         if directory:
             Path(directory).mkdir(parents=True, exist_ok=True)
@@ -146,8 +152,9 @@ class PatchPreview:
             self.folder = Path(self.temp.name)
             # virtual_unit writes zero-based parent slots with 65535 for its
             # root. Stingray exposes 1-based node IDs and -1 for that root.
-            desc = {"version": self.definition.get("revision", 1), "unit": "c0dec0dec0dec0de",
-                    "definition": self.definition, "worldNodes": self.world_nodes,
+            desc = {"parts": [{"unit": key, "version": part.get("revision", 1), "definition": part}
+                              for key, part in self.parts],
+                    "worldNodes": self.world_nodes,
                     "parents": [-1, *(parent + 1 for parent in self.parents[1:])]}
             (self.folder / "profile.lua").write_text("return " + literal(desc), "utf8")
             for source, dest in (("HD2ContactPhysics.lua", "solver.lua"),
